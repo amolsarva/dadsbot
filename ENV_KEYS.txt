@@ -1,3 +1,0 @@
-- SUPABASE_URL: required for Supabase client initialization.
-- SUPABASE_SERVICE_ROLE_KEY: required for Supabase storage access; service role recommended.
-- SUPABASE_STORAGE_BUCKET: required bucket name for storing artifacts.

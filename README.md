@@ -1,86 +1,73 @@
-# DadsBot
+# Dadsbot
 
-DadsBot is a Next.js 14 app that captures long-form oral histories with warm, biographer-style prompts. This README consolidates the scattered docs across the repo so you can bootstrap, deploy, and debug without hunting for context.
+A patient voice interviewer a parent can simply talk to. Every conversation is recorded, transcribed, summarised and folded into a running life story the family can read.
 
-## Product snapshot
-- **Purpose:** capture long-form oral histories with the [Interview Guide](docs/interview-guide.md) tone.
-- **Session flow:** one-button capture, automatic speech-to-text, assistant reply synthesis, and optional email summaries.
-- **Continuity tools:** per-user memory primers, session manifests, fallbacks pulled from structured copy, and diagnostics surfaces for operators.
-- **Interface highlights:** compact account selector with active-handle badge, inline status + debug log, and footer commit stamp linking to the deployed build.
+**v2 (Nov 2026)** is a rewrite. v1 (turn-based Gemini audio uploads, ~21k lines) lives in git history on `main` before the v2 merge.
 
-## Experience map
-1. **Pick an account** (or create a new handle) from the badge dropdown — history, settings, diagnostics, and primers scope to that handle.
-2. **Start recording** from the hero button. The recorder calibrates noise, captures the user turn, and posts it to `/api/ask-audio`.
-3. **Ask pipeline:**
-   - Session memory (history, asked questions, primer) is fetched via `lib/data.ts`.
-   - Google Gemini is prompted with the interview guide, primer snapshot, and recent turns. If it fails, curated fallbacks from `docs/fallback-texts.md` keep the interview moving.
-   - The assistant reply plays through the recorder when available, otherwise falls back to browser SpeechSynthesis.
-4. **Finalize session:** `/api/finalize-session` renders transcripts, emails the recap when configured, archives manifests, and rewrites the per-user memory primer.
-5. **Review + iterate:** `/history`, `/settings`, and `/diagnostics` expose transcripts, account preferences, recent API errors, and locally cached debug payloads. Session manifests (the "Memory Log" view of each recording) are persisted under the `sessions/` blob prefix for download or inspection.
+## How it works
 
-## Deployment & hosting
-- **Reference hosting:** Netlify + Blobs/Functions was the previous target; Vercel + Supabase is now the reference deployment for Next.js 14 with App Router.
-- **Netlify migration status:** Prior checklists referenced `docs/netlify-migration-guide.md`, but that file is absent. Use the hosting comparison below and the Supabase checklist to configure storage and diagnostics.
-- **Platform comparison:**
-  - **Vercel + Supabase (recommended):** zero-config Next.js deploys with Supabase storage. Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_STORAGE_BUCKET` in every environment.
-  - **Cloudflare Pages + Workers + R2:** replace `lib/blob.ts` with an R2 helper and supply R2 credentials explicitly.
-  - **Render + S3-compatible storage:** wire `lib/blob.ts` to S3/B2/R2; preview deploys are manual.
-  - **AWS Amplify Hosting + S3:** update `lib/blob.ts` for S3 and configure IAM roles explicitly.
-  - **Fly.io + S3-compatible storage:** bring your own CI/CD; ensure storage env vars exist before boot.
+**Storyteller** (e.g. Dad) gets a personal link `/t/<link>`. No login, no app. One big *Start talking* button, then a natural conversation:
 
-## Environment variables
-- **Supabase storage:** `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET` (validated in `utils/blob-env.ts`).
-- **Supabase tables:** `SUPABASE_SESSIONS_TABLE` and `SUPABASE_TURNS_TABLE` are both **required** — neither has a default, and `/api/save-turn` rejects every turn when the turns table is unset. Client diagnostics expect `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET`, and `NEXT_PUBLIC_SUPABASE_TURNS_TABLE`.
-- **Email:** `DEFAULT_NOTIFY_EMAIL` must be a real inbox and `MAIL_FROM` must be set before a recap can send; both are validated when used, not at boot.
-- **Providers:** `GOOGLE_API_KEY` (transcription + interviewer replies, required), `OPENAI_API_KEY` (text-to-speech, required), `RESEND_API_KEY` or `SENDGRID_API_KEY` (recap email, optional). `GOOGLE_MODEL` is optional — `lib/google.ts` falls back to `gemini-2.5-flash-lite`.
-- **Checking configuration:** `GET /api/setup-status` reports which required groups are present (presence only, never values). The app surfaces the same list in the UI when a session fails to start.
-- **Platform context:** diagnostics log `VERCEL`, `VERCEL_ENV`, and `NODE_ENV` for traceability.
+- Voice is **OpenAI Realtime over WebRTC** (`gpt-realtime-2.1`). The browser connects straight to OpenAI with a short-lived secret minted by `/api/talk/start`, so it feels like a phone call. Semantic voice-activity detection (eagerness `low`, tuned for people who pause mid-thought) decides when they've finished. They can interrupt the bot.
+- Before each conversation the server builds the interviewer's instructions (`lib/interviewer.ts`) from: the family's background notes, the life-story notes so far, the last five conversation summaries, and the family's "ask about" topics. Second and later conversations pick up where they left off.
+- If they say they're tired / done, the bot says goodbye and calls an `end_conversation` tool; the page ends itself. There's also an *I'm done for today* button and *Pause*.
+- **Durability:** the transcript is saved ~1.5s after every change (`/api/talk/save`, merge never shrinks it). Both voices are mixed and recorded with MediaRecorder and uploaded in 10-second chunks (`/api/talk/audio`). A dropped connection auto-reconnects into the same conversation (the bot says "sorry, we got cut off"). A closed tab is finished automatically after 10 minutes of silence.
+- Screen wake lock keeps the phone awake. Plain-language errors with step-by-step mic-permission help for iPhone/Android.
 
-## Supabase setup
-- **Bucket readiness:** service role must be allowed to list/create buckets and objects; `lib/blob.ts` will attempt bucket creation (`public: false`). Storage policies must allow service-role uploads/list/deletes.
-- **Sessions table:** use `docs/supabase-schema.sql` to create/align `public.sessions` with `id`, `created_at`, `email_to`, `status`, `duration_ms`, `total_turns`, and `artifacts` columns (UUID `id` is required).
-- **Turns table:** ensure columns `session_id`, `turn`, and `transcript` exist alongside optional `assistant_reply`, `provider`, `manifest_url`, `user_audio_url`, `assistant_audio_url`, `duration_ms`, and `assistant_duration_ms`. Run the schema script to add indexes and uniqueness constraints.
-- **RLS policies:** enable RLS on `public.conversation_turns` and add per-user or per-tenant policies (templates in `docs/conversation-turns-rls.md`). Keep service role access unless you adjust the code paths.
-- **Network/domain:** `SUPABASE_URL` must end with `.supabase.co` or `.supabase.net`; allow outbound access from the hosting platform.
+**Family** signs in at `/` with `FAMILY_PASSCODE`:
 
-## Memory primer lifecycle
-- A primer is maintained **per user handle** under `memory/primers/{normalized-handle}.md` (unassigned sessions use `memory/primers/unassigned.md`). Legacy single-primer blobs at `memory/MemoryPrimer.txt` are still cleaned up for backwards compatibility.
-- After each finalize:
-  1. Key sentences from the latest user turns are categorised by Interview Guide stage.
-  2. All sessions for that handle are re-analysed, newest notes flagged as “Latest”, and a biography-style cheat sheet is rewritten.
-  3. The markdown snapshot is uploaded to blob storage and cached in-memory for fast reuse.
-- Storage is Supabase Storage (`lib/blob.ts`), not Netlify Blobs. Inspect primers and manifests in the Supabase dashboard under the `SUPABASE_STORAGE_BUCKET` bucket, or via the `sessions/` and `memory/primers/` prefixes with the Supabase CLI. Session manifests live under `sessions/{id}/` alongside transcripts.
+- Storytellers dashboard → per person: Conversations, Life story (editable), Ask about (topic queue, ticked off automatically when covered), Settings & link (rotate link, voice, background).
+- Each conversation: title, summary, highlights, audio player + download, full transcript, copy transcript, rewrite summary, hide (never deleted).
 
-## Calibration & copy sources
-- **Interview scaffolding:** `docs/interview-guide.md` and `lib/interview-guide.ts` load the guide at runtime.
-- **Fallback copy system:** edit `docs/fallback-texts.md`, then run `pnpm fallback:sync` to refresh `lib/fallback-texts.ts` and `lib/fallback-texts.generated.ts`. Placeholders like `{DETAIL}` or `{DATE}` are replaced at runtime.
-- **Memory primer engine:** `lib/data.ts` manages manifests, blob storage, and the per-handle biography builder.
-- **UI copy & styling:** `app/page.tsx`, `app/globals.css`, and `app/layout.tsx` (footer shows commit + timestamp).
-- **Automation scripts:** `scripts/extract-fallback-copy.mjs` and other helpers under `scripts/` for blob inspection.
+**After each conversation** (`lib/process.ts`): audio chunks are stitched into one file per recording segment; `gpt-5.4-mini` writes title/summary/highlights, marks covered topics, and rewrites the life-story notes (People / Places / Life so far / Stories told / Threads to follow up), keeping every earlier fact.
 
-## Diagnostics & audits
-- **Diagnostics dashboard:** `/diagnostics` shows health checks, provider failures, and links to localStorage payloads (`DIAGNOSTIC_TRANSCRIPT_STORAGE_KEY`, `DIAGNOSTIC_PROVIDER_ERROR_STORAGE_KEY`). The home panel mirrors recent state transitions; browser storage keeps a rolling log per handle.
-- **Blob helpers:** `app/api/blob/[...path]` surfaces inline blob contents from Supabase Storage. Browse the `sessions/` and `memory/primers/` prefixes in the Supabase Storage dashboard.
-- **OpenAI diagnostics:** `/api/diagnostics/openai` now refuses to run unless both `OPENAI_API_KEY` and `OPENAI_DIAGNOSTICS_MODEL` are set; it logs hypotheses and fails fast with `missing_openai_api_key`/`missing_openai_model` errors when env vars are absent.
-- **Google usage audit:**
-  - Real Google calls occur in `app/api/ask-audio/route.ts` and `app/api/session/[id]/intro/route.ts` (REST) plus `app/api/diagnostics/google/route.ts` (SDK). All require `GOOGLE_API_KEY` and `GOOGLE_MODEL`.
-  - `lib/google.ts` resolves `GOOGLE_MODEL` and builds a Gemini client via `@google/generative-ai`. It does **not** call OpenAI — OpenAI is used only for text-to-speech in `lib/openaiTts.ts`.
-  - Removing Google: replace REST calls in `ask-audio` and session intro, remove diagnostics route, and drop Google env vars/dependency. Reintroducing Google should centralize client creation and add env validation.
+## Storage
 
-## Hosting diagnostics & branch hygiene
-- Diagnostics log platform context and env summaries so deploys fail fast when secrets are missing. Ensure `[diagnostic]` logs remain prefixed and include timestamps in any new tooling.
-- Historical branch sync notes (see `docs/branch-sync-report.md`) showed only `main` existed at that time; recreate the branch locally if you need to mirror that baseline.
+Everything is files in one blob store (`lib/store.ts`), under the `v2/` prefix:
 
-## ToDoLater highlights
-Active backlog lives in [ToDoLater.txt](ToDoLater.txt). Key themes still open:
-- **Flow resilience:** restore the richer multi-turn interview cadence, add heartbeat/timeout safeguards, and surface state-change logging for stuck turns.
-- **Realtime polish:** integrate robust blob storage + authenticated email delivery, add audio playback diagnostics, and wire streaming/OpenAI voice providers with interruption handling.
-- **Product extensions:** expand the history UI (per-turn media + playback), resume sessions with recaps, expose provider switches, and build end-to-end tests for the first-turn/finalize pipeline.
+```
+people/<pid>.json                 person (name, callName, about, voice, linkId, topics)
+people/<pid>/story.md             life-story notes
+people/<pid>/sessions/<sid>.json  one conversation (turns, status, summary, audio parts)
+links/<linkId>.json               talk link -> person
+audio/<sid>/chunks/SSS-NNNNN.ext  10s recording chunks (segment, sequence)
+audio/<sid>/part-SSS.ext          stitched recording per segment
+```
 
-## Quick commands
-- **Fallback sync:** `pnpm fallback:sync` after editing fallback copy.
-- **Supabase schema:** run statements in `docs/supabase-schema.sql` to align tables and indexes.
-- **Storage inspection:** browse the `SUPABASE_STORAGE_BUCKET` bucket in the Supabase dashboard (`sessions/<SESSION_ID>/session-<SESSION_ID>.json` holds each session manifest).
-- **Config check:** `curl -s localhost:3000/api/setup-status | jq` lists any missing required environment variables.
-- **Full CI locally:** `npm run ci-check` (lint + type-check + build); `npm test` for unit tests. CI runs all of these on every pull request.
+- `STORAGE=supabase` (default when `SUPABASE_URL` + key are set): private Supabase Storage bucket `STORAGE_BUCKET` (default `dadsbot-stories`, created automatically). No database tables needed.
+- `STORAGE=local`: a folder (`.data/`, or `LOCAL_DATA_DIR`). Run entirely on your own machine.
 
+v1's data (Supabase tables `sessions`, `conversation_turns`, bucket `lgxscwrjtzbclfuguojf`) is untouched.
+
+## Environment
+
+| Var | |
+|---|---|
+| `OPENAI_API_KEY` | required (realtime voice + summaries) |
+| `FAMILY_PASSCODE` | required, the family sign-in |
+| `AUTH_SECRET` | 32+ random chars, signs the family cookie |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | for Supabase storage (service/secret key) |
+| `STORAGE`, `STORAGE_BUCKET`, `LOCAL_DATA_DIR` | optional, see above |
+| `REALTIME_MODEL`, `TRANSCRIBE_MODEL`, `SUMMARY_MODEL` | optional overrides (`gpt-realtime-2.1`, `gpt-4o-transcribe`, `gpt-5.4-mini`) |
+| `APP_TIMEZONE` | optional, default `America/New_York` |
+
+`GET /api/health` reports which are present (never values).
+
+## Develop & test
+
+```bash
+npm install
+npm run dev                      # http://localhost:3000
+npm run check                    # types + unit tests + build
+STORAGE=local npx next start -p 3123 &
+OPENAI_API_KEY=... node scripts/make-test-voice.mjs     # builds tests/fixtures/storyteller.wav once
+APP=http://localhost:3123 FAMILY_PASSCODE=... node scripts/e2e-voice.mjs
+```
+
+`e2e-voice.mjs` is the real test: a synthetic 77-year-old storyteller (OpenAI TTS) is injected as the microphone and holds a live conversation with the interviewer, then the script checks transcript, recording, auto-end, summary, life story and topic coverage. `PERSON_URL=...` reuses a person to test memory across conversations. `scripts/screens.mjs` screenshots every page at phone/desktop, light/dark.
+
+Note: Chrome's `--use-fake-device-for-media-stream` hangs under automation on macOS, hence the getUserMedia shim. Run these outside the Claude Code command sandbox (WebAudio fails inside it).
+
+## Deploy
+
+Vercel project `dadsbot` (team amolsarvas-projects). Set the env vars above for Production, then `vercel deploy --prod`.

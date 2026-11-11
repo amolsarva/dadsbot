@@ -1,22 +1,17 @@
 node_modules/
 .next/
 .vercel/
-dist/
-tsconfig.tsbuildinfo
+.data/
+test-results/
+*.tsbuildinfo
 .env
 .env.*
-.env*
 !.env.example
-*token*
-*secret*
 .DS_Store
-coverage/
-playwright-report/
-.vscode/
-.idea/
 *.log
-!ops/**/*.log
-# Local secrets / scratch files
-ENVgithubkeyDONTPUSH.md
-keys.txt
-dadsbot-supabase-testing.txt
+# private, Mac-only (see mac-scripts/git-privacy)
+AI-README.md
+_private/
+_notes/
+*.private.*
+tests/fixtures/*.wav
