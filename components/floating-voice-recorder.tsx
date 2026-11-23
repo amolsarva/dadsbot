@@ -53,6 +53,13 @@ interface FloatingVoiceRecorderProps {
 
   // Handlers
   onStartAgain: () => void
+  /** Clears the alert and resumes from exactly where things went wrong. */
+  onRetry: () => void
+
+  /** The question currently being asked, shown as a caption. */
+  currentPrompt: string | null
+  /** How many questions have been asked so far (the opener is 1). */
+  questionNumber: number
 }
 
 export function FloatingVoiceRecorder({
@@ -85,6 +92,9 @@ export function FloatingVoiceRecorder({
   accountHandle,
   onNameYourself,
   onStartAgain,
+  onRetry,
+  currentPrompt,
+  questionNumber,
 }: FloatingVoiceRecorderProps) {
   const isSessionActive = hasStarted && (machineState !== 'idle' || finishRequested)
   const showWelcome = !hasStarted && !startupError && !fatalError && !finishRequested
@@ -95,7 +105,7 @@ export function FloatingVoiceRecorder({
     message: string
     details: string[]
   } | null = fatalError
-    ? { kind: 'fatal', title: 'We had to stop', message: fatalError, details: fatalDetails }
+    ? { kind: 'fatal', title: 'We had to pause', message: fatalError, details: fatalDetails }
     : startupError
       ? { kind: 'startup', title: 'We can’t start just yet', message: startupError, details: startupDetails }
       : providerError
@@ -185,13 +195,25 @@ export function FloatingVoiceRecorder({
             </span>
           </button>
 
+          {/* The question in writing as well as out loud: easier for anyone
+              hard of hearing, and the only way to follow along if no voice
+              could play at all. */}
+          {hasStarted && currentPrompt && machineState !== 'doneSuccess' ? (
+            <p className="recorder-caption" aria-live="polite">
+              {currentPrompt}
+            </p>
+          ) : null}
+
           {isSessionActive && (
             <div className="status-block">
-              {turn > 0 ? (
-                <div className="status-turn">
-                  Question {turn}
-                  {machineState === 'doneSuccess' ? ' · saved' : ''}
-                </div>
+              {machineState === 'doneSuccess' ? (
+                turn > 0 ? (
+                  <div className="status-turn">
+                    {turn} {turn === 1 ? 'answer' : 'answers'} saved
+                  </div>
+                ) : null
+              ) : questionNumber > 0 ? (
+                <div className="status-turn">Question {questionNumber}</div>
               ) : null}
               <div className="status-text">{statusMessage}</div>
               {showSkipButton ? (
@@ -234,7 +256,7 @@ export function FloatingVoiceRecorder({
             <div className="alert-banner alert-banner--error" role="alert">
               <div className="alert-banner__title">{activeAlert.title}</div>
               <div className="alert-banner__message">{activeAlert.message}</div>
-              <button type="button" className="btn-primary alert-banner__retry" onClick={onStartAgain}>
+              <button type="button" className="btn-primary alert-banner__retry" onClick={onRetry}>
                 Try again
               </button>
               {/* Everything below is for whoever set the app up, not the person

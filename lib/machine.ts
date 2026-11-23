@@ -54,7 +54,9 @@ export const useInterviewMachine = create<Store>((set, get) => ({
   elapsedMs: 0,
   setDisabled: (value) => set({ disabled: value }),
   toDone: () => set({ state: 'doneSuccess', label: computeLabel('doneSuccess'), disabled: false }),
-  pushLog: (message) => set((state) => ({ debugLog: [...state.debugLog, message] })),
+  // Bounded: a long interview logs several lines a turn, and this lives for the
+  // whole visit.
+  pushLog: (message) => set((state) => ({ debugLog: [...state.debugLog, message].slice(-400) })),
   primary: () => {
     const { state, disabled } = get()
     if (disabled) return

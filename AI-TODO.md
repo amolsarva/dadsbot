@@ -336,6 +336,45 @@ how you reproduced it.
     run; nightly export + rehearsed restore (P1-4); Next 15 upgrade; per-handle
     hydration (P2-1); teach the auto-push script to run `ci-check`.
 
+- **Interview-loop pass, 23 Nov 2026 (branch `claude/upbeat-ramanujan-a3uzhn`).**
+  Found by driving the built app with a fake microphone and stubbed APIs
+  (`tests/e2e/interview-loop.spec.ts`), not by reading. Each was reproduced on
+  `d980060` first:
+  - **Every interview halted at the second answer.** The auto-advance timer
+    re-entered `runTurnLoop` from its own closure, so `turn` was always the
+    first render's 0 and every answer was sent as turn 1 — overwriting turn 1's
+    audio and colliding with the `(session_id, turn)` unique index, which
+    surfaced as "Turn failed — saving data was unsuccessful". The counter now
+    lives in a ref and the loop re-enters through `runTurnLoopRef`.
+  - **"Start again" reused the finished session**, restarting numbering at 1
+    against the same id, so the second story of a visit could not save either.
+    Finalize now discards the session and Start again opens a new one.
+  - **"Try again" did nothing.** It called the Start-again reset, which cleared
+    none of the errors; the circle stayed disabled until a reload. It now
+    resumes exactly where things failed (`RetryAction`): re-start the session,
+    re-send the held answer, re-save, re-finalize or re-ask the opener.
+  - **A failed turn threw the answer away.** The recording is now held until the
+    server understands it, so Try again re-sends it — the storyteller never has
+    to repeat a story.
+  - **A voice (TTS) failure stopped the interview** and lost an answer that had
+    already been transcribed, because saving waited for playback. Saving now
+    starts as soon as the reply arrives (retried 3× with backoff, only the
+    failed parts), playback falls back to the browser voice, and the question is
+    always captioned on screen.
+  - **The server's fallback opener was treated as fatal**, defeating the
+    fallback copy system. It is now used.
+  - **"Skip ahead" never worked**: the Speaking state was set after playback
+    finished. **Turn audio from Safari was saved labelled `audio/webm`.**
+  - **Turns ended after a 0.9s pause**, cutting older speakers off mid-thought;
+    now 2.8s (pressing the circle still ends a turn at once). **The first word
+    of every answer was clipped** because recording began only after speech was
+    detected; it now records from the start of listening.
+  - Desktop layout: the recorder floated above the grid and pushed the sidebar
+    under it; it now sits in the content column (and first on phones).
+  - A stale provider error from a previous visit no longer greets the user.
+  - **Not verified here:** a physical iPhone (P0-4 still open), and the e2e
+    suite is not in CI — run it locally with `npm run test:ui -- interview-loop`.
+
 ---
 
 ## Verification cheat sheet

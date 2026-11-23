@@ -100,6 +100,11 @@ export async function recordUntilSilence(options) {
   rec.ondataavailable = (e) => {
     if (e.data && e.data.size) chunks.push(e.data)
   }
+  // Record from the moment we start listening, not from the moment speech is
+  // detected. Detection needs several loud frames in a row, so starting the
+  // recorder then clipped the first word or two of every answer — and soft
+  // openings ("Well, my father…") the most.
+  rec.start()
   let started = false
   let startedAt = 0
   let lastLoud = performance.now()
@@ -134,6 +139,9 @@ export async function recordUntilSilence(options) {
       if (!started) {
         if (shouldForceStop()) {
           stopReason = 'force_stop_before_start'
+          try {
+            if (rec.state === 'recording') rec.stop()
+          } catch {}
           finish({ blob: new Blob([], { type: mime }), durationMs: 0, started: false, stopReason, mimeType: mime })
           return
         }
@@ -141,7 +149,7 @@ export async function recordUntilSilence(options) {
           if (++loudStreak >= 3) {
             started = true
             startedAt = now
-            rec.start()
+            lastLoud = now
             stopReason = 'pending'
           }
         } else {
@@ -169,6 +177,9 @@ export async function recordUntilSilence(options) {
       }
     }
     function cleanup() {
+      try {
+        if (rec.state === 'recording') rec.stop()
+      } catch {}
       try {
         proc.disconnect()
         output.disconnect()

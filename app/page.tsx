@@ -25,12 +25,43 @@ import { ChatTab } from '@/components/tabs/chat-tab'
 import { HistoryTab } from '@/components/tabs/history-tab'
 import { SettingsTab } from '@/components/tabs/settings-tab'
 import { FloatingVoiceRecorder } from '@/components/floating-voice-recorder'
+import { cancelBrowserVoice, speakWithBrowserVoice } from '@/lib/tts'
 
 const HARD_TURN_LIMIT_MS = 90_000
+// How long a pause ends a turn. Older storytellers pause mid-thought far more
+// than the ~0.9s this used to allow, and being cut off mid-story is the worst
+// thing this app can do to them. Pressing the circle still ends a turn at once.
+const TURN_SILENCE_MS = 2_200
+const TURN_SILENCE_GRACE_MS = 600
+const PERSIST_ATTEMPTS = 3
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** Length of a synthesized reply, for the turn record. 0 if it cannot be read. */
+function measureAudioDurationMs(base64: string, mime: string): Promise<number> {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return Promise.resolve(0)
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (value: number) => {
+      if (done) return
+      done = true
+      resolve(Number.isFinite(value) && value > 0 ? Math.round(value * 1000) : 0)
+    }
+    try {
+      const audio = new Audio()
+      audio.preload = 'metadata'
+      audio.onloadedmetadata = () => finish(audio.duration)
+      audio.onerror = () => finish(0)
+      audio.src = `data:${mime};base64,${base64}`
+      setTimeout(() => finish(0), 1500)
+    } catch {
+      finish(0)
+    }
+  })
+}
 const DEFAULT_BASELINE = 0.004
 const MIN_BASELINE = 0.0004
 const MAX_BASELINE = 0.05
-const INTRO_MIN_PREP_MS = 700
 
 const clampBaseline = (value: number | null | undefined) => {
   if (!Number.isFinite(value ?? NaN) || !value) {
@@ -569,6 +600,36 @@ type AssistantPlayback = {
   durationMs: number
 }
 
+type SynthesizedSpeech = { base64: string; mime: string }
+
+/** A recorded answer that has not yet been understood by the server. Kept so a
+ *  failed turn can be retried without asking the storyteller to repeat it. */
+type PendingAnswer = {
+  turnNumber: number
+  b64: string
+  format: string
+  mime: string
+  durationMs: number
+  recMeta: { started: boolean; stopReason: string }
+}
+
+type PersistTaskId = 'save-turn' | 'session-user' | 'session-assistant'
+
+/** A turn that was heard and answered but not yet fully saved. */
+type PersistJob = {
+  sessionId: string
+  turnNumber: number
+  b64: string
+  mime: string
+  durationMs: number
+  transcript: string
+  reply: string
+  assistant: AssistantPlayback
+  remaining: PersistTaskId[]
+}
+
+type RetryAction = 'session' | 'answer' | 'persist' | 'finalize' | 'intro' | 'resume'
+
 export function Home({ userHandle }: { userHandle?: string }) {
   const normalizedHandle = normalizeHandle(userHandle) ?? null
   const displayHandle = userHandle?.trim() || null
@@ -632,7 +693,6 @@ export function Home({ userHandle }: { userHandle?: string }) {
   const sessionAudioDurationRef = useRef<number>(0)
   const baselineRef = useRef<number | null>(null)
   const finishRequestedRef = useRef(false)
-  const sessionInitRef = useRef(false)
   const lastAnnouncedSessionIdRef = useRef<string | null>(null)
   const lastLoggedHandleRef = useRef<string | null>(null)
   const conversationRef = useRef<SummarizableTurn[]>([])
@@ -643,6 +703,22 @@ export function Home({ userHandle }: { userHandle?: string }) {
   const accountSwitcherRef = useRef<HTMLDivElement | null>(null)
   const newUserInputRef = useRef<HTMLInputElement | null>(null)
   const maintenanceRanRef = useRef(false)
+  // The turn counter lives in a ref because the loop re-enters itself from a
+  // timer. Reading `turn` state there captured a stale value, so every answer
+  // after the first was numbered 1 — overwriting turn 1's audio and colliding
+  // with the (session_id, turn) unique index, which halted every interview at
+  // the second answer.
+  const turnRef = useRef(0)
+  const runTurnLoopRef = useRef<() => Promise<void>>(async () => {})
+  const pendingAnswerRef = useRef<PendingAnswer | null>(null)
+  const pendingPersistRef = useRef<PersistJob | null>(null)
+  const pendingRecordingRef = useRef<{ blob: Blob; mimeType: string; durationMs: number } | null>(null)
+  const retryActionRef = useRef<RetryAction | null>(null)
+  const introDoneRef = useRef(false)
+  const [currentPrompt, setCurrentPrompt] = useState<string | null>(null)
+  // Counts questions actually asked (the opener is question 1). `turn` counts
+  // saved answers, which lags by one while a reply is being spoken.
+  const [questionNumber, setQuestionNumber] = useState(0)
 
   const stopAutoAdvance = useCallback(() => {
     if (typeof window !== 'undefined' && autoAdvanceTimeoutRef.current !== null) {
@@ -846,8 +922,6 @@ export function Home({ userHandle }: { userHandle?: string }) {
     [],
   )
 
-  const MAX_TURNS = Number.POSITIVE_INFINITY
-
   const updateMachineState = useCallback(
     (
       next:
@@ -903,29 +977,16 @@ export function Home({ userHandle }: { userHandle?: string }) {
     setFatalDetails([])
   }, [normalizedHandle])
 
-  useEffect(() => {
-    if (sessionInitRef.current) return
-    sessionInitRef.current = true
+  const sessionInitGenerationRef = useRef(0)
+
+  const initSession = useCallback(() => {
     if (typeof window === 'undefined') return
-
-    let cancelled = false
-
-    try {
-      const raw = window.localStorage.getItem(DIAGNOSTIC_PROVIDER_ERROR_STORAGE_KEY)
-      if (raw) {
-        const parsed = JSON.parse(raw) as DiagnosticProviderErrorPayload
-        if (parsed && typeof parsed === 'object') {
-          providerErrorRef.current = parsed
-          if (parsed.resolved !== true) {
-            setProviderError(parsed)
-          }
-        }
-      }
-    } catch {}
+    const generation = ++sessionInitGenerationRef.current
+    const cancelled = () => generation !== sessionInitGenerationRef.current
 
     ensureSessionIdOnce(normalizedHandle)
       .then((result) => {
-        if (cancelled) return
+        if (cancelled()) return
         if (!result.id || !result.id.trim().length) {
           const message = 'Session initialization returned an empty identifier.'
           logSessionDiagnostic('error', message, { result })
@@ -955,7 +1016,7 @@ export function Home({ userHandle }: { userHandle?: string }) {
         }
       })
       .catch((error) => {
-        if (cancelled) return
+        if (cancelled()) return
         const detail = error instanceof Error ? error.message : 'Unknown error'
         const detailMessage = truncateForLog(detail, 200)
         pushLog('Session initialization failed: ' + detailMessage)
@@ -966,11 +1027,42 @@ export function Home({ userHandle }: { userHandle?: string }) {
         clearStoredSessionId(normalizedHandle)
         setSessionId(null)
       })
-
-    return () => {
-      cancelled = true
-    }
   }, [normalizedHandle, pushLog])
+
+  /** Forgets the current session so the next story starts a fresh one. */
+  const discardSession = useCallback(() => {
+    const { state } = getScopedSessionState(normalizedHandle)
+    state.inMemorySessionId = null
+    state.sessionStartPromise = null
+    clearStoredSessionId(normalizedHandle)
+    lastAnnouncedSessionIdRef.current = null
+    setSessionId(null)
+  }, [normalizedHandle])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    // No run-once guard: ensureSessionIdOnce de-duplicates concurrent starts,
+    // and a guard combined with this cleanup left React's dev double-mount
+    // with a cancelled first run and no second one.
+
+    // A provider error from an earlier visit is kept for /diagnostics, but it is
+    // not shown here: greeting someone with "I'm having trouble hearing you"
+    // before they have said a word is alarming and not actionable.
+    try {
+      const raw = window.localStorage.getItem(DIAGNOSTIC_PROVIDER_ERROR_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as DiagnosticProviderErrorPayload
+        if (parsed && typeof parsed === 'object') {
+          providerErrorRef.current = parsed
+        }
+      }
+    } catch {}
+
+    initSession()
+    return () => {
+      sessionInitGenerationRef.current += 1
+    }
+  }, [initSession])
 
   useEffect(() => {
     return () => {
@@ -1019,6 +1111,20 @@ export function Home({ userHandle }: { userHandle?: string }) {
     }
   }, [])
 
+  // Whatever is currently speaking, so "skip ahead" can stop it whichever of
+  // the three playback paths is in use.
+  const stopActiveSpeechRef = useRef<(() => void) | null>(null)
+
+  const skipSpeech = useCallback(() => {
+    try {
+      recorderRef.current?.skipPlayback()
+    } catch {}
+    try {
+      stopActiveSpeechRef.current?.()
+    } catch {}
+    cancelBrowserVoice()
+  }, [])
+
   const playWithAudioElement = useCallback(
     async (
       base64: string,
@@ -1029,254 +1135,126 @@ export function Home({ userHandle }: { userHandle?: string }) {
     ) => {
       if (typeof window === 'undefined') return 0
       return await new Promise<number>((resolve) => {
+        let settled = false
+        const settle = (value: number) => {
+          if (settled) return
+          settled = true
+          stopActiveSpeechRef.current = null
+          resolve(value)
+        }
         try {
-          const src = `data:${mime};base64,${base64}`
-          const audio = new Audio(src)
-          const triggerStart = () => {
-            if (!options?.onStart) return
-            try {
-              options.onStart()
-            } catch {}
-          }
+          const audio = new Audio(`data:${mime};base64,${base64}`)
           let started = false
           const ensureStarted = () => {
             if (started) return
             started = true
-            triggerStart()
+            try {
+              options?.onStart?.()
+            } catch {}
           }
-          audio.onended = () => {
-            const durationMs = Math.round((audio.duration || 0) * 1000)
-            resolve(durationMs)
+          stopActiveSpeechRef.current = () => {
+            try {
+              audio.pause()
+            } catch {}
+            settle(Math.round((audio.currentTime || 0) * 1000))
           }
-          audio.onerror = () => {
-            resolve(0)
-          }
+          audio.onended = () => settle(Math.round((audio.duration || 0) * 1000))
+          audio.onerror = () => settle(0)
           audio.onplay = ensureStarted
           audio.onplaying = ensureStarted
           const playPromise = audio.play()
           if (playPromise && typeof playPromise.then === 'function') {
-            playPromise
-              .then(() => {
-                ensureStarted()
-              })
-              .catch((_err) => {
-                resolve(0)
-              })
+            playPromise.then(ensureStarted).catch(() => settle(0))
           } else {
             ensureStarted()
           }
-        } catch (err: any) {
-          resolve(0)
+        } catch {
+          settle(0)
         }
       })
     },
     [],
   )
 
-  const playAssistantResponse = useCallback(
-    async (
-      text: string,
-      options?: {
-        onPlaybackStart?: () => void
-      },
-    ): Promise<AssistantPlayback> => {
-      if (!text) return { base64: null, mime: 'audio/mpeg', durationMs: 0 }
-      pushLog('Assistant reply ready → playing')
+  /** Fetches the hosted voice for `text`. Returns null if it is unavailable. */
+  const synthesizeSpeech = useCallback(
+    async (text: string): Promise<SynthesizedSpeech | null> => {
+      if (!text) return null
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ text, speed: 1.22 }),
         })
-        if (!res.ok) {
-          throw new Error('tts_failed')
-        }
+        if (!res.ok) throw new Error(`tts_http_${res.status}`)
         const data = await res.json()
-        if (!data?.audioBase64 || typeof data.audioBase64 !== 'string') {
-          throw new Error('tts_invalid')
-        }
-        const mime = typeof data.mime === 'string' ? data.mime : 'audio/mpeg'
+        if (!data?.audioBase64 || typeof data.audioBase64 !== 'string') throw new Error('tts_invalid')
+        return { base64: data.audioBase64, mime: typeof data.mime === 'string' ? data.mime : 'audio/mpeg' }
+      } catch (err) {
+        pushLog(`Hosted voice unavailable: ${truncateForLog(err instanceof Error ? err.message : String(err), 120)}`)
+        return null
+      }
+    },
+    [pushLog],
+  )
+
+  /**
+   * Says `text` out loud and resolves when it has finished (or been skipped).
+   * Never throws: if the hosted voice fails it falls back to the browser's own
+   * voice, and the words are always shown on screen as well. A failed voice
+   * used to stop the whole interview and discard the answer just given.
+   */
+  const playAssistantResponse = useCallback(
+    async (
+      text: string,
+      options?: {
+        onPlaybackStart?: () => void
+        speech?: SynthesizedSpeech | null
+      },
+    ): Promise<AssistantPlayback> => {
+      if (!text) return { base64: null, mime: 'audio/mpeg', durationMs: 0 }
+      setCurrentPrompt(text)
+      setQuestionNumber((value) => value + 1)
+      let playbackStartFired = false
+      const firePlaybackStart = () => {
+        if (playbackStartFired) return
+        playbackStartFired = true
+        try {
+          options?.onPlaybackStart?.()
+        } catch {}
+      }
+      const speech = options && 'speech' in options ? options.speech ?? null : await synthesizeSpeech(text)
+      if (speech) {
+        pushLog('Assistant reply ready → playing')
         let durationMs = 0
         const recorder = recorderRef.current
-        let playbackStartFired = false
-        const firePlaybackStart = () => {
-          if (playbackStartFired) return
-          playbackStartFired = true
-          if (options?.onPlaybackStart) {
+        if (recorder) {
+          try {
+            // Mark as speaking before awaiting: the promise only resolves when
+            // playback ends, so firing afterwards meant "skip ahead" never worked.
+            const playback = recorder.playAssistantBase64(speech.base64, speech.mime)
+            firePlaybackStart()
+            durationMs = (await playback)?.durationMs ?? 0
+            return { base64: speech.base64, mime: speech.mime, durationMs }
+          } catch {
+            pushLog('Recorder playback failed, falling back to direct audio')
             try {
-              options.onPlaybackStart()
+              recorder.skipPlayback()
             } catch {}
           }
         }
-        if (recorder) {
-          try {
-            const playback = await recorder.playAssistantBase64(data.audioBase64, mime)
-            firePlaybackStart()
-            durationMs = playback?.durationMs ?? 0
-          } catch (err: any) {
-            pushLog('Recorder playback failed, falling back to direct audio')
-            // Stop any partial SessionRecorder playback before falling back
-            try { recorder.skipPlayback() } catch {}
-            durationMs = await playWithAudioElement(data.audioBase64, mime, {
-              onStart: firePlaybackStart,
-            })
-          }
-        } else {
-          durationMs = await playWithAudioElement(data.audioBase64, mime, {
-            onStart: firePlaybackStart,
-          })
+        durationMs = await playWithAudioElement(speech.base64, speech.mime, { onStart: firePlaybackStart })
+        if (durationMs > 0 || playbackStartFired) {
+          return { base64: speech.base64, mime: speech.mime, durationMs }
         }
-        return { base64: data.audioBase64, mime, durationMs }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : 'tts_failed'
-        pushLog(`TTS request failed: ${truncateForLog(reason, 160)}`)
-        throw (err instanceof Error ? err : new Error(reason || 'tts_failed'))
+        pushLog('Audio element playback failed; trying browser voice')
       }
+      const spoke = await speakWithBrowserVoice(text, { onStart: firePlaybackStart })
+      pushLog(spoke ? 'Spoke with browser voice' : 'No voice available — question shown on screen only')
+      return { base64: speech?.base64 ?? null, mime: speech?.mime ?? 'audio/mpeg', durationMs: 0 }
     },
-    [playWithAudioElement, pushLog],
+    [playWithAudioElement, pushLog, synthesizeSpeech],
   )
-
-  const finalizeNow = useCallback(async () => {
-    if (!sessionId) return
-    // Prevent any auto-advance from firing during or after finalization
-    stopAutoAdvance()
-    finishRequestedRef.current = true
-    setFinishRequested(true)
-    setManualStopRequested(false)
-    manualStopRef.current = false
-    updateMachineState('thinking')
-    try {
-      let sessionAudioUrl = sessionAudioUrlRef.current
-      let sessionAudioDurationMs = sessionAudioDurationRef.current
-
-      if (!sessionAudioUrl && recorderRef.current) {
-        try {
-          const recording = await recorderRef.current.stop()
-          recorderRef.current = null
-          sessionAudioDurationMs = recording.durationMs
-          const saved = await saveSessionRecording({
-            sessionId,
-            blob: recording.blob,
-            mimeType: recording.mimeType || 'audio/webm',
-            durationMs: recording.durationMs,
-          })
-          if (saved.ok) {
-            sessionAudioUrl = saved.url
-            if (typeof saved.durationMs === 'number') {
-              sessionAudioDurationMs = saved.durationMs
-            }
-            if (saved.via === 'inline') pushLog('Session audio stored via inline fallback')
-          } else {
-            pushLog(`Failed to store session audio (${saved.reason})`)
-          }
-        } catch (err) {
-          pushLog('Session audio capture failed')
-          try {
-            recorderRef.current?.cancel()
-          } catch {}
-          recorderRef.current = null
-        }
-      }
-
-      sessionAudioUrlRef.current = sessionAudioUrl
-      sessionAudioDurationRef.current = sessionAudioDurationMs
-
-      const { email: preferredEmail, emailsEnabled } = readEmailPreferences(normalizedHandle)
-      const trimmedEmail = preferredEmail && preferredEmail.trim().length ? preferredEmail.trim() : undefined
-      const emailForSession = emailsEnabled ? trimmedEmail : undefined
-
-      const payload = {
-        sessionId,
-        sessionAudioUrl: sessionAudioUrl || undefined,
-        sessionAudioDurationMs: sessionAudioDurationMs || undefined,
-        email: emailForSession,
-        emailsEnabled,
-      }
-
-      async function inspect(label: string, response: Response | null, options?: { optional?: boolean }) {
-        if (!response) {
-          pushLog(`${label} failed: no response`)
-          return false
-        }
-        let payload: any = null
-        let logged = false
-        try {
-          payload = await response.clone().json()
-          pushLog(`${label}: ` + JSON.stringify(payload))
-          logged = true
-        } catch {
-          try {
-            const text = await response.clone().text()
-            if (text.trim().length) {
-              pushLog(`${label}: ${text}`)
-              logged = true
-            }
-          } catch {}
-        }
-        if (!logged) {
-          pushLog(`${label}: status ${response.status}`)
-        }
-
-        const payloadError = payload && typeof payload.error === 'string' ? payload.error : null
-        const shouldIgnoreMissingSession =
-          options?.optional && payloadError && /session not found/i.test(payloadError)
-
-        if (!response.ok || (payload && payload.ok === false)) {
-          if (shouldIgnoreMissingSession) {
-            pushLog(`${label} skipped (stateless runtime)`)
-            return true
-          }
-          pushLog(`${label} not ok (status ${response.status})`)
-          return false
-        }
-        return true
-      }
-
-      let legacyRes: Response | null = null
-      try {
-        legacyRes = await fetch(`/api/finalize-session`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        })
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'request_failed'
-        pushLog(`Finalized (blob) failed: ${message}`)
-        throw err
-      }
-
-      const legacyOk = await inspect('Finalized (blob)', legacyRes)
-      if (!legacyOk) throw new Error('Finalize failed')
-
-      let memOk = true
-      try {
-        const memRes = await fetch(`/api/session/${sessionId}/finalize`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            clientDurationMs: sessionAudioDurationMs,
-            sessionAudioUrl: sessionAudioUrl || undefined,
-          }),
-        })
-        memOk = await inspect('Finalized (mem)', memRes, { optional: true })
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'request_failed'
-        pushLog(`Finalized (mem) failed: ${message}`)
-        memOk = false
-      }
-
-      if (!memOk) throw new Error('Finalize failed')
-
-      toDone()
-    } catch {
-      pushLog('Finalize failed')
-      updateMachineState('readyToContinue')
-    } finally {
-      conversationRef.current = []
-      // Keep finishRequestedRef = true to prevent auto-advance from restarting
-      // the turn loop on a finalized session. It gets reset in onStartAgain.
-    }
-  }, [normalizedHandle, pushLog, sessionId, stopAutoAdvance, toDone, updateMachineState])
 
   const requestManualStop = useCallback(() => {
     if (!inTurnRef.current) return
@@ -1304,9 +1282,15 @@ export function Home({ userHandle }: { userHandle?: string }) {
     } catch {}
   }, [])
 
+  /**
+   * Stops the conversation and shows one plain sentence plus a Try again
+   * button. `retry` says what Try again should do, so it resumes exactly where
+   * things went wrong instead of starting over.
+   */
   const recordFatal = useCallback(
-    (message: string, details: string[] = []) => {
+    (message: string, details: string[] = [], retry: RetryAction = 'resume') => {
       const normalized = details.filter((detail) => typeof detail === 'string' && detail.trim().length)
+      retryActionRef.current = retry
       setFatalError(message)
       setFatalDetails(normalized)
       fatalErrorRef.current = message
@@ -1323,6 +1307,247 @@ export function Home({ userHandle }: { userHandle?: string }) {
     [pushLog, stopAutoAdvance, updateMachineState],
   )
 
+  const sendPersistTask = useCallback(async (job: PersistJob, id: PersistTaskId): Promise<string | null> => {
+    let response: Response
+    try {
+      if (id === 'save-turn') {
+        response = await fetch('/api/save-turn', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: job.sessionId,
+            turn: job.turnNumber,
+            wav: job.b64,
+            // The container the browser really recorded — Safari records mp4.
+            mime: job.mime,
+            duration_ms: job.durationMs,
+            reply_text: job.reply,
+            transcript: job.transcript,
+            provider: 'google',
+            assistant_wav: job.assistant.base64 || undefined,
+            assistant_mime: job.assistant.mime || undefined,
+            assistant_duration_ms: job.assistant.durationMs || 0,
+          }),
+        })
+      } else {
+        const role = id === 'session-user' ? 'user' : 'assistant'
+        response = await fetch(`/api/session/${job.sessionId}/turn`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ role, text: role === 'user' ? job.transcript || '' : job.reply || '' }),
+        })
+      }
+    } catch (error) {
+      return `${id}: request failed — ${truncateForLog(error instanceof Error ? error.message : String(error), 120)}`
+    }
+    if (response.ok) return null
+    const detail = await extractResponseError(response)
+    // A retry after a lost response finds the row already written. That is a
+    // success, not a reason to stop the storyteller.
+    if (id === 'save-turn' && /duplicate key|unique constraint/i.test(detail.message || '')) return null
+    return `${id}: HTTP ${detail.status}${detail.message ? ` — ${truncateForLog(detail.message, 160)}` : ''}`
+  }, [])
+
+  /**
+   * Saves a turn, retrying with backoff. Only the parts that failed are sent
+   * again, and the two timeline entries stay in order (the storyteller's words,
+   * then the reply). Returns the failures still outstanding, empty on success.
+   */
+  const runPersistJob = useCallback(
+    async (job: PersistJob): Promise<string[]> => {
+      let failures: string[] = []
+      for (let attempt = 0; attempt < PERSIST_ATTEMPTS && job.remaining.length; attempt += 1) {
+        if (attempt > 0) await sleep(1000 * attempt)
+        const wantsSaveTurn = job.remaining.includes('save-turn')
+        const timeline = job.remaining.filter((id) => id !== 'save-turn')
+        const saveTurnPromise = wantsSaveTurn ? sendPersistTask(job, 'save-turn') : Promise.resolve(null)
+        const timelinePromise = (async () => {
+          for (let i = 0; i < timeline.length; i += 1) {
+            const error = await sendPersistTask(job, timeline[i])
+            if (error) return { left: timeline.slice(i), error }
+          }
+          return { left: [] as PersistTaskId[], error: null as string | null }
+        })()
+        const [saveTurnError, timelineResult] = await Promise.all([saveTurnPromise, timelinePromise])
+        failures = [saveTurnError, timelineResult.error].filter((value): value is string => Boolean(value))
+        job.remaining = [...(saveTurnError ? (['save-turn'] as PersistTaskId[]) : []), ...timelineResult.left]
+        if (failures.length) pushLog(`[turn ${job.turnNumber}] Save attempt ${attempt + 1} failed: ${failures.join(' | ')}`)
+      }
+      return job.remaining.length ? failures : []
+    },
+    [pushLog, sendPersistTask],
+  )
+
+  const finalizeNow = useCallback(async () => {
+    if (!sessionId) return
+    // Prevent any auto-advance from firing during or after finalization
+    stopAutoAdvance()
+    finishRequestedRef.current = true
+    setFinishRequested(true)
+    setManualStopRequested(false)
+    manualStopRef.current = false
+    updateMachineState('thinking')
+    try {
+      // An answer that was heard but not yet saved goes first, so pressing
+      // "I'm finished" can never drop the last thing someone said.
+      if (pendingPersistRef.current) {
+        const failures = await runPersistJob(pendingPersistRef.current)
+        if (failures.length) throw new Error(`Unsaved answer: ${failures.join(' | ')}`)
+        pendingPersistRef.current = null
+      }
+
+      let sessionAudioUrl = sessionAudioUrlRef.current
+      let sessionAudioDurationMs = sessionAudioDurationRef.current
+
+      if (!sessionAudioUrl && !pendingRecordingRef.current && recorderRef.current) {
+        try {
+          const recording = await recorderRef.current.stop()
+          recorderRef.current = null
+          sessionAudioDurationMs = recording.durationMs
+          if (recording.blob.size) pendingRecordingRef.current = recording
+        } catch {
+          pushLog('Session audio capture failed')
+          try {
+            recorderRef.current?.cancel()
+          } catch {}
+          recorderRef.current = null
+        }
+      }
+
+      // The recording is held in a ref until it uploads, so a retry of a failed
+      // finalize uploads the same recording rather than an empty one.
+      if (!sessionAudioUrl && pendingRecordingRef.current) {
+        const recording = pendingRecordingRef.current
+        const saved = await saveSessionRecording({
+          sessionId,
+          blob: recording.blob,
+          mimeType: recording.mimeType || 'audio/webm',
+          durationMs: recording.durationMs,
+        })
+        if (saved.ok) {
+          sessionAudioUrl = saved.url
+          if (typeof saved.durationMs === 'number') sessionAudioDurationMs = saved.durationMs
+          pendingRecordingRef.current = null
+          if (saved.via === 'inline') pushLog('Session audio stored via inline fallback')
+        } else {
+          pushLog(`Failed to store session audio (${saved.reason})`)
+        }
+      }
+
+      sessionAudioUrlRef.current = sessionAudioUrl
+      sessionAudioDurationRef.current = sessionAudioDurationMs
+
+      const { email: preferredEmail, emailsEnabled } = readEmailPreferences(normalizedHandle)
+      const trimmedEmail = preferredEmail && preferredEmail.trim().length ? preferredEmail.trim() : undefined
+      const emailForSession = emailsEnabled ? trimmedEmail : undefined
+
+      const payload = {
+        sessionId,
+        sessionAudioUrl: sessionAudioUrl || undefined,
+        sessionAudioDurationMs: sessionAudioDurationMs || undefined,
+        email: emailForSession,
+        emailsEnabled,
+      }
+
+      async function inspect(label: string, response: Response | null, options?: { optional?: boolean }) {
+        if (!response) {
+          pushLog(`${label} failed: no response`)
+          return false
+        }
+        let body: any = null
+        try {
+          body = await response.clone().json()
+          pushLog(`${label}: ${truncateForLog(JSON.stringify(body), 300)}`)
+        } catch {
+          pushLog(`${label}: status ${response.status}`)
+        }
+        const payloadError = body && typeof body.error === 'string' ? body.error : null
+        const shouldIgnoreMissingSession = options?.optional && payloadError && /session not found/i.test(payloadError)
+        if (!response.ok || (body && body.ok === false)) {
+          if (shouldIgnoreMissingSession) {
+            pushLog(`${label} skipped (stateless runtime)`)
+            return true
+          }
+          pushLog(`${label} not ok (status ${response.status})`)
+          return false
+        }
+        return true
+      }
+
+      const legacyRes = await fetch(`/api/finalize-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!(await inspect('Finalized (blob)', legacyRes))) throw new Error('Finalize failed')
+
+      const memRes = await fetch(`/api/session/${sessionId}/finalize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          clientDurationMs: sessionAudioDurationMs,
+          sessionAudioUrl: sessionAudioUrl || undefined,
+        }),
+      })
+      if (!(await inspect('Finalized (mem)', memRes, { optional: true }))) throw new Error('Finalize failed')
+
+      conversationRef.current = []
+      pendingRecordingRef.current = null
+      toDone()
+      // This session is closed. "Start again" must open a new one: reusing it
+      // restarted turn numbering at 1 against the same session id, and the
+      // (session_id, turn) unique index rejected every turn of the next story.
+      discardSession()
+    } catch (error) {
+      recordFatal(
+        'I could not finish saving just now. Your answers are kept — press Try again.',
+        [`Reason: ${truncateForLog(error instanceof Error ? error.message : String(error), 200)}`],
+        'finalize',
+      )
+    }
+  }, [
+    discardSession,
+    normalizedHandle,
+    pushLog,
+    recordFatal,
+    runPersistJob,
+    sessionId,
+    stopAutoAdvance,
+    toDone,
+    updateMachineState,
+  ])
+
+  /** Records a turn as done, then ends the session or listens for the next answer. */
+  const completeTurn = useCallback(
+    async (turnNumber: number, endAfter: boolean) => {
+      turnRef.current = turnNumber
+      setTurn(turnNumber)
+      inTurnRef.current = false
+      pushLog('Finished playing → ready')
+
+      if (finishRequestedRef.current || endAfter) {
+        if (!finishRequestedRef.current) {
+          finishRequestedRef.current = true
+          setFinishRequested(true)
+        }
+        await finalizeNow()
+        return
+      }
+      updateMachineState('readyToContinue')
+      if (fatalErrorRef.current || startupErrorRef.current || typeof window === 'undefined') return
+      stopAutoAdvance()
+      autoAdvanceTimeoutRef.current = window.setTimeout(() => {
+        autoAdvanceTimeoutRef.current = null
+        if (!finishRequestedRef.current && !fatalErrorRef.current && !startupErrorRef.current) {
+          // Through the ref: calling `runTurnLoop` directly from inside itself
+          // re-ran the copy from the first render, with stale state.
+          runTurnLoopRef.current().catch(() => {})
+        }
+      }, 50)
+    },
+    [finalizeNow, pushLog, stopAutoAdvance, updateMachineState],
+  )
+
   const runTurnLoop = useCallback(async () => {
     if (!sessionId) return
     if (startupErrorRef.current || fatalErrorRef.current) return
@@ -1331,111 +1556,121 @@ export function Home({ userHandle }: { userHandle?: string }) {
     inTurnRef.current = true
     manualStopRef.current = false
     setManualStopRequested(false)
-    const currentTurnNumber = turn + 1
+    const currentTurnNumber = turnRef.current + 1
     let diagnosticSynopsis: DiagnosticTranscriptPayload | null = null
     try {
-      let b64 = ''
-      let recDuration = 0
-      let baselineToUse = baselineRef.current ?? DEFAULT_BASELINE
-      let recMeta = { started: false, stopReason: 'unknown' as string }
-      // Must reflect the container the browser actually produced — Safari records
-      // mp4, and labelling those bytes 'webm' made transcription fail on iPhone.
-      let recFormat = 'webm'
+      let answer = pendingAnswerRef.current
+      if (answer && answer.turnNumber !== currentTurnNumber) answer = null
 
-      // Only calibrate on first turn or if we don't have a baseline yet
-      // Skip calibration on subsequent turns to reduce lag
-      if (!baselineRef.current) {
-        updateMachineState('calibrating')
-        pushLog('Calibrating microphone baseline')
-        try {
-          const measured = clampBaseline(await calibrateRMS(0.5))
-          baselineToUse = measured
-          baselineRef.current = measured
-          pushLog(`Baseline ready: ${measured.toFixed(4)}`)
-        } catch (err) {
-          baselineToUse = DEFAULT_BASELINE
-          pushLog(`Baseline calibration failed. Using default value ${baselineToUse.toFixed(4)}.`)
-        }
+      if (answer) {
+        pushLog(`[turn ${currentTurnNumber}] Sending the saved answer again — no need to repeat it`)
       } else {
-        pushLog(`Using cached baseline: ${baselineToUse.toFixed(4)}`)
-      }
-
-      updateMachineState('recording')
-      pushLog(`Recording started (baseline ${baselineToUse.toFixed(4)})`)
-      try {
-        const hardStopAt = Date.now() + HARD_TURN_LIMIT_MS
-        const rec = await recordUntilSilence({
-          baseline: baselineToUse,
-          minDurationMs: 800,
-          maxDurationMs: HARD_TURN_LIMIT_MS,
-          silenceMs: 700,
-          graceMs: 200,
-          startRatio: 2.4,
-          stopRatio: 1.8,
-          quietStreak: 6,
-          shouldForceStop: () => {
-            if (finishRequestedRef.current) return true
-            if (manualStopRef.current) return true
-            return Date.now() >= hardStopAt
-          },
-          onAudioLevel: (level: number) => setAudioLevel(Math.min(level, 10)),
-        })
-        b64 = await blobToBase64(rec.blob)
-        recDuration = rec.durationMs || 0
-        recFormat = formatFromMimeType(rec.mimeType || rec.blob?.type)
-        recMeta = { started: Boolean(rec.started), stopReason: rec.stopReason || 'unknown' }
-      } catch {
-        const silent = new Blob([new Uint8Array(1)], { type: 'audio/webm' })
-        b64 = await blobToBase64(silent)
-        recDuration = 500
-        recFormat = 'webm'
-        recMeta = { started: false, stopReason: 'record_error' }
-      }
-      const manualStopDuringTurn = manualStopRef.current
-      if (recDuration < 100 && !recMeta.started) {
-        pushLog(`No voice detected (${Math.round(recDuration)}ms) — returning to ready state.`)
-        await playDoneDetectingSound()
-        diagnosticSynopsis = {
-          text: '',
-          turn: currentTurnNumber,
-          at: new Date().toISOString(),
-          isEmpty: true,
-          reason: manualStopDuringTurn ? 'manual_stop' : 'no_voice_detected',
-          meta: { ...recMeta, manualStop: manualStopDuringTurn },
-          provider: null,
+        let baselineToUse = baselineRef.current ?? DEFAULT_BASELINE
+        // Only calibrate on the first turn; later turns reuse the baseline.
+        if (!baselineRef.current) {
+          updateMachineState('calibrating')
+          pushLog('Calibrating microphone baseline')
+          try {
+            const measured = clampBaseline(await calibrateRMS(0.5))
+            baselineToUse = measured
+            baselineRef.current = measured
+            pushLog(`Baseline ready: ${measured.toFixed(4)}`)
+          } catch {
+            baselineToUse = DEFAULT_BASELINE
+            pushLog(`Baseline calibration failed. Using default value ${baselineToUse.toFixed(4)}.`)
+          }
         }
-        publishTranscriptSynopsis(diagnosticSynopsis)
+
+        updateMachineState('recording')
+        pushLog(`Recording started (baseline ${baselineToUse.toFixed(4)})`)
+        let rec: Awaited<ReturnType<typeof recordUntilSilence>>
+        try {
+          const hardStopAt = Date.now() + HARD_TURN_LIMIT_MS
+          rec = await recordUntilSilence({
+            baseline: baselineToUse,
+            minDurationMs: 800,
+            maxDurationMs: HARD_TURN_LIMIT_MS,
+            silenceMs: TURN_SILENCE_MS,
+            graceMs: TURN_SILENCE_GRACE_MS,
+            startRatio: 2.4,
+            stopRatio: 1.8,
+            quietStreak: 6,
+            shouldForceStop: () => {
+              if (finishRequestedRef.current) return true
+              if (manualStopRef.current) return true
+              return Date.now() >= hardStopAt
+            },
+            onAudioLevel: (level: number) => setAudioLevel(Math.min(level, 10)),
+          })
+        } catch (error) {
+          // This used to send a one-byte placeholder to the model as if it were
+          // an answer. A microphone that cannot open is something the
+          // storyteller can usually fix, so say so.
+          recordFatal(
+            'I can’t hear the microphone. Please allow microphone access, then press Try again.',
+            [`Reason: ${truncateForLog(error instanceof Error ? error.message : String(error), 160)}`],
+            'resume',
+          )
+          return
+        }
+
+        const recDuration = rec.durationMs || 0
+        const recMeta = { started: Boolean(rec.started), stopReason: rec.stopReason || 'unknown' }
+        const manualStopDuringTurn = manualStopRef.current
+        if (recDuration < 100 && !recMeta.started) {
+          pushLog(`No voice detected (${Math.round(recDuration)}ms) — returning to ready state.`)
+          await playDoneDetectingSound()
+          publishTranscriptSynopsis({
+            text: '',
+            turn: currentTurnNumber,
+            at: new Date().toISOString(),
+            isEmpty: true,
+            reason: manualStopDuringTurn ? 'manual_stop' : 'no_voice_detected',
+            meta: { ...recMeta, manualStop: manualStopDuringTurn },
+            provider: null,
+          })
+          manualStopRef.current = false
+          setManualStopRequested(false)
+          inTurnRef.current = false
+          if (finishRequestedRef.current) {
+            await finalizeNow()
+          } else {
+            updateMachineState('readyToContinue')
+          }
+          return
+        }
+        if (recDuration < 100) {
+          pushLog(`Warning: captured very short audio (${Math.round(recDuration)}ms, stop_reason=${recMeta.stopReason}).`)
+          diagnosticSynopsis = {
+            text: '',
+            turn: currentTurnNumber,
+            at: new Date().toISOString(),
+            isEmpty: true,
+            reason: manualStopDuringTurn ? 'manual_stop' : 'short_audio',
+            meta: { ...recMeta, manualStop: manualStopDuringTurn },
+            provider: null,
+          }
+        }
+        const mime = rec.mimeType || rec.blob?.type || 'audio/webm'
+        answer = {
+          turnNumber: currentTurnNumber,
+          b64: await blobToBase64(rec.blob),
+          format: formatFromMimeType(mime),
+          mime,
+          durationMs: recDuration,
+          recMeta,
+        }
+        // Held until the server has understood it, so a failure can be retried
+        // without asking the storyteller to say it all again.
+        pendingAnswerRef.current = answer
         manualStopRef.current = false
         setManualStopRequested(false)
-        inTurnRef.current = false
-        updateMachineState('readyToContinue')
-        return
+        pushLog('Recording stopped → thinking')
+        await playDoneDetectingSound()
       }
-      if (recDuration < 100) {
-        pushLog(`Warning: captured very short audio (${Math.round(recDuration)}ms).`)
-        const detailParts = [
-          `started=${recMeta.started ? 'yes' : 'no'}`,
-          `manual_stop=${manualStopDuringTurn ? 'yes' : 'no'}`,
-          `stop_reason=${recMeta.stopReason}`,
-        ]
-        pushLog(`turn dropped: silent audio (${detailParts.join(', ')})`)
-        diagnosticSynopsis = {
-          text: '',
-          turn: currentTurnNumber,
-          at: new Date().toISOString(),
-          isEmpty: true,
-          reason: manualStopDuringTurn
-            ? 'manual_stop'
-            : 'short_audio',
-          meta: { ...recMeta, manualStop: manualStopDuringTurn },
-          provider: null,
-        }
-      }
-      manualStopRef.current = false
-      setManualStopRequested(false)
-      pushLog('Recording stopped → thinking')
-      await playDoneDetectingSound()
+
       updateMachineState('thinking')
+      const turnNumber = currentTurnNumber
 
       let askRes: AskResponse | null = null
       let askResStatus: number | null = null
@@ -1445,7 +1680,7 @@ export function Home({ userHandle }: { userHandle?: string }) {
         const res = await fetch('/api/ask-audio', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ audio: b64, format: recFormat, sessionId, turn: turn + 1 }),
+          body: JSON.stringify({ audio: answer.b64, format: answer.format, sessionId, turn: turnNumber }),
         })
         askResStatus = res.status
         const rawText = await res.text()
@@ -1487,30 +1722,29 @@ export function Home({ userHandle }: { userHandle?: string }) {
         }
       }
 
-      const turnNumber = currentTurnNumber
+      const answerNotUnderstood = (details: string[]) =>
+        recordFatal(
+          'I didn’t quite catch that. Press Try again — I still have your answer, so there’s no need to repeat it.',
+          details,
+          'answer',
+        )
 
       if (!askRes) {
         const detailParts: string[] = []
-        if (typeof providerErrorForTurn?.status === 'number') {
-          detailParts.push(`Status: ${providerErrorForTurn.status}`)
-        }
-        if (providerErrorForTurn?.message) {
-          detailParts.push(`Message: ${truncateForLog(providerErrorForTurn.message, 160)}`)
-        }
-        if (askRawSnippet) {
-          detailParts.push(`Response: ${askRawSnippet}`)
-        }
-        if (!detailParts.length) {
-          detailParts.push('ask-audio returned no usable reply.')
-        }
+        if (typeof providerErrorForTurn?.status === 'number') detailParts.push(`Status: ${providerErrorForTurn.status}`)
+        if (providerErrorForTurn?.message) detailParts.push(`Message: ${truncateForLog(providerErrorForTurn.message, 160)}`)
+        if (askRawSnippet) detailParts.push(`Response: ${askRawSnippet}`)
+        if (!detailParts.length) detailParts.push('ask-audio returned no usable reply.')
         if (providerErrorForTurn) {
           providerErrorRef.current = { ...providerErrorForTurn, resolved: false }
-          setProviderError(providerErrorRef.current)
           publishProviderError(providerErrorRef.current)
-          pushLog(`[turn ${turnNumber}] Provider error flagged → ${providerErrorForTurn.status ? `HTTP ${providerErrorForTurn.status}` : 'request failed'} [${providerErrorForTurn.reason || 'unknown'}] ${truncateForLog(providerErrorForTurn.message || '', 160)}`)
+          pushLog(
+            `[turn ${turnNumber}] Provider error flagged → ${
+              providerErrorForTurn.status ? `HTTP ${providerErrorForTurn.status}` : 'request failed'
+            } [${providerErrorForTurn.reason || 'unknown'}] ${truncateForLog(providerErrorForTurn.message || '', 160)}`,
+          )
         }
-        const fatalDetails = [...detailParts, 'Resolve diagnostics before continuing.']
-        recordFatal('Sorry — I did not catch that. Please try again.', fatalDetails)
+        answerNotUnderstood(detailParts)
         return
       }
 
@@ -1523,82 +1757,67 @@ export function Home({ userHandle }: { userHandle?: string }) {
         typeof askDebug?.providerError === 'string' && askDebug.providerError.trim().length
           ? askDebug.providerError.trim()
           : undefined
-      if (
-        askDebug?.reason === 'provider_error' ||
-        (typeof providerStatus === 'number' && providerStatus >= 400)
-      ) {
+      if (askDebug?.reason === 'provider_error' || (typeof providerStatus === 'number' && providerStatus >= 400)) {
         providerErrorForTurn = {
           status: providerStatus ?? null,
           message: providerErrorMessage || 'Provider request failed',
           reason: askDebug?.reason || 'provider_error',
-          snippet: askDebug?.providerResponseSnippet
-            ? truncateForLog(askDebug.providerResponseSnippet, 200)
-            : undefined,
+          snippet: askDebug?.providerResponseSnippet ? truncateForLog(askDebug.providerResponseSnippet, 200) : undefined,
           at: new Date().toISOString(),
         }
       }
-      if (!providerErrorForTurn && askRes && askRes.ok === false) {
+      if (!providerErrorForTurn && askRes.ok === false) {
         providerErrorForTurn = {
           status: providerStatus ?? askResStatus,
-          message:
-            providerErrorMessage ||
-            (typeof askRes.reply === 'string' && askRes.reply.trim().length
-              ? askRes.reply.trim()
-              : 'ask-audio returned an error'),
+          message: providerErrorMessage || 'ask-audio returned an error',
           reason: askDebug?.reason || 'ask_audio_error',
-          snippet: askDebug?.providerResponseSnippet
-            ? truncateForLog(askDebug.providerResponseSnippet, 200)
-            : undefined,
+          snippet: askDebug?.providerResponseSnippet ? truncateForLog(askDebug.providerResponseSnippet, 200) : undefined,
           at: new Date().toISOString(),
         }
       }
       if (providerErrorForTurn) {
         providerErrorRef.current = { ...providerErrorForTurn, resolved: false }
-        setProviderError(providerErrorRef.current)
         publishProviderError(providerErrorRef.current)
         pushLog(
           `[turn ${turnNumber}] Provider error flagged → ${
             providerErrorForTurn.status ? `HTTP ${providerErrorForTurn.status}` : 'request failed'
-          } [${providerErrorForTurn.reason || 'unknown'}] ${truncateForLog(
-            providerErrorForTurn.message,
-            160,
-          )}`,
+          } [${providerErrorForTurn.reason || 'unknown'}] ${truncateForLog(providerErrorForTurn.message, 160)}`,
         )
-      } else {
-        if (providerErrorRef.current && providerErrorRef.current.resolved !== true) {
-          const resolvedPayload: DiagnosticProviderErrorPayload = {
-            ...providerErrorRef.current,
-            resolved: true,
-            resolvedAt: new Date().toISOString(),
-          }
-          providerErrorRef.current = resolvedPayload
-          publishProviderError(resolvedPayload)
+      } else if (providerErrorRef.current && providerErrorRef.current.resolved !== true) {
+        const resolvedPayload: DiagnosticProviderErrorPayload = {
+          ...providerErrorRef.current,
+          resolved: true,
+          resolvedAt: new Date().toISOString(),
         }
-        setProviderError(null)
+        providerErrorRef.current = resolvedPayload
+        publishProviderError(resolvedPayload)
       }
+      setProviderError(null)
+
+      // A fallback here means the model never heard the answer (no transcript).
+      // Moving on would silently drop it from the record, so keep the audio and
+      // offer to send it again.
       if (askDebug?.usedFallback) {
         const fallbackDetails: string[] = []
-        if (askDebug.reason) {
-          fallbackDetails.push(`Reason: ${truncateForLog(askDebug.reason, 160)}`)
-        }
+        if (askDebug.reason) fallbackDetails.push(`Reason: ${truncateForLog(askDebug.reason, 160)}`)
         if (askDebug.providerResponseSnippet) {
           fallbackDetails.push(`Provider snippet: ${truncateForLog(askDebug.providerResponseSnippet, 200)}`)
         }
-        fallbackDetails.push('Resolve diagnostics before continuing.')
-        recordFatal('Turn failed — provider fallback triggered.', fallbackDetails)
+        answerNotUnderstood(fallbackDetails)
         return
       }
 
       if (!rawReply) {
-        const missingDetails: string[] = []
-        if (askDebug?.providerResponseSnippet) {
-          missingDetails.push(`Provider snippet: ${truncateForLog(askDebug.providerResponseSnippet, 200)}`)
-        }
-        missingDetails.push('Resolve diagnostics before continuing.')
-        recordFatal('Turn failed — assistant reply missing.', missingDetails)
+        answerNotUnderstood(
+          askDebug?.providerResponseSnippet
+            ? [`Provider snippet: ${truncateForLog(askDebug.providerResponseSnippet, 200)}`]
+            : ['The assistant reply was empty.'],
+        )
         return
       }
 
+      // Understood: the held recording is no longer needed for a retry.
+      pendingAnswerRef.current = null
       const reply = rawReply
 
       if (askDebug?.memory) {
@@ -1608,39 +1827,13 @@ export function Home({ userHandle }: { userHandle?: string }) {
         if (askDebug.memory.highlightDetail) {
           memoryParts.push(`highlight: ${truncateForLog(askDebug.memory.highlightDetail || '', 120)}`)
         }
-        if (askDebug.memory.historyPreview) {
-          memoryParts.push(`history preview: ${truncateForLog(askDebug.memory.historyPreview, 160)}`)
-        }
-        if (memoryParts.length) {
-          pushLog(`[turn ${turnNumber}] Memory snapshot → ${memoryParts.join(' · ')}`)
-        }
-        if (askDebug.memory.recentConversationPreview) {
-          pushLog(
-            `[turn ${turnNumber}] Recent conversation preview → ${truncateForLog(
-              askDebug.memory.recentConversationPreview,
-              180,
-            )}`,
-          )
-        }
-        if (askDebug.memory.askedQuestionsPreview && askDebug.memory.askedQuestionsPreview.length) {
-          const avoidList = formatPreviewList(askDebug.memory.askedQuestionsPreview, 4)
-          if (avoidList) {
-            pushLog(`[turn ${turnNumber}] Avoid repeating → ${avoidList}`)
-          }
-        }
-        if (askDebug.memory.primerPreview) {
-          pushLog(`[turn ${turnNumber}] Primer preview → ${truncateForLog(askDebug.memory.primerPreview, 160)}`)
-        }
+        pushLog(`[turn ${turnNumber}] Memory snapshot → ${memoryParts.join(' · ')}`)
+        const avoidList = formatPreviewList(askDebug.memory.askedQuestionsPreview, 4)
+        if (avoidList) pushLog(`[turn ${turnNumber}] Avoid repeating → ${avoidList}`)
       }
 
+      const providerLabel = askDebug?.provider || askRes?.provider || 'assistant'
       const transcriptLog = transcript.trim().length ? truncateForLog(transcript, 200) : ''
-      const providerLabel = askDebug?.usedFallback
-        ? `fallback (${askDebug.reason || 'guard'})`
-        : askDebug?.provider || askRes?.provider || 'assistant'
-      if (diagnosticSynopsis) {
-        diagnosticSynopsis = { ...diagnosticSynopsis, provider: providerLabel }
-      }
-
       if (transcriptLog) {
         pushLog(`[turn ${turnNumber}] Heard → ${transcriptLog}`)
         publishTranscriptSynopsis({
@@ -1648,239 +1841,84 @@ export function Home({ userHandle }: { userHandle?: string }) {
           turn: turnNumber,
           at: new Date().toISOString(),
           isEmpty: false,
-          meta: { ...recMeta, manualStop: manualStopDuringTurn },
+          meta: { ...answer.recMeta, manualStop: false },
           provider: providerLabel,
         })
         diagnosticSynopsis = null
       } else {
         pushLog(`[turn ${turnNumber}] Heard → (no transcript captured)`)
-        if (!diagnosticSynopsis) {
-          diagnosticSynopsis = {
-            text: '',
-            turn: turnNumber,
-            at: new Date().toISOString(),
-            isEmpty: true,
-            reason: 'no_transcript_returned',
-            meta: { ...recMeta, manualStop: manualStopDuringTurn },
-            provider: providerLabel,
-          }
-        }
-        if (diagnosticSynopsis) {
-          publishTranscriptSynopsis(diagnosticSynopsis)
-        }
-      }
-
-      pushLog(`[turn ${turnNumber}] Reply via ${providerLabel} → ${truncateForLog(reply, 200)}`)
-      if (askDebug?.providerResponseSnippet) {
-        pushLog(
-          `[turn ${turnNumber}] Provider snippet → ${truncateForLog(askDebug.providerResponseSnippet, 200)}`,
+        publishTranscriptSynopsis(
+          diagnosticSynopsis
+            ? { ...diagnosticSynopsis, provider: providerLabel }
+            : {
+                text: '',
+                turn: turnNumber,
+                at: new Date().toISOString(),
+                isEmpty: true,
+                reason: 'no_transcript_returned',
+                meta: { ...answer.recMeta, manualStop: false },
+                provider: providerLabel,
+              },
         )
+        diagnosticSynopsis = null
       }
-      if (typeof providerStatus === 'number') {
-        pushLog(`[turn ${turnNumber}] Provider status → ${providerStatus}`)
-      }
-      if (providerErrorMessage) {
-        pushLog(`[turn ${turnNumber}] Provider error → ${truncateForLog(providerErrorMessage, 160)}`)
-      }
-      if (askDebug?.usedFallback && askDebug.reason) {
-        pushLog(`[turn ${turnNumber}] Fallback reason → ${truncateForLog(askDebug.reason, 160)}`)
-      }
-      if (transcript) {
-        conversationRef.current.push({ role: 'user', text: transcript })
-      }
-      if (reply) {
-        conversationRef.current.push({ role: 'assistant', text: reply })
-      }
+      pushLog(`[turn ${turnNumber}] Reply via ${providerLabel} → ${truncateForLog(reply, 200)}`)
+
+      if (transcript) conversationRef.current.push({ role: 'user', text: transcript })
+      conversationRef.current.push({ role: 'assistant', text: reply })
 
       const completionIntent = detectCompletionIntent(transcript)
       const completionDetected = completionIntent.shouldStop && completionIntent.confidence !== 'low'
-      const providerSuggestedStop = endIntent === true
       if (completionIntent.shouldStop) {
         const match = completionIntent.matchedPhrases.join(', ')
-        const suffix = match.length ? `: ${match}` : ''
-        if (completionDetected) {
-          pushLog(`Completion intent detected (${completionIntent.confidence})${suffix}`)
-        } else {
-          pushLog(`Low-confidence completion intent ignored (${completionIntent.confidence})${suffix}`)
-        }
+        pushLog(
+          `${completionDetected ? 'Completion intent detected' : 'Low-confidence completion intent ignored'} (${
+            completionIntent.confidence
+          })${match ? `: ${match}` : ''}`,
+        )
       }
-
-      let assistantPlayback: AssistantPlayback = { base64: null, mime: 'audio/mpeg', durationMs: 0 }
-      let playbackStarted = false
-      pushLog('Preparing assistant audio')
-      updateMachineState('speakingPrep')
-      try {
-        assistantPlayback = await playAssistantResponse(reply, {
-          onPlaybackStart: () => {
-            playbackStarted = true
-            updateMachineState('playing')
-          },
-        })
-        if (!playbackStarted) {
-          updateMachineState('playing')
-        }
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : 'Unknown TTS error'
-        recordFatal('I could not speak out loud. Please check your volume and try again.', [
-          `Reason: ${truncateForLog(reason, 160)}`,
-          'Review the text-to-speech diagnostics before retrying.',
-        ])
-        return
-      }
-
-      const persistenceTasks = [
-        {
-          id: 'save-turn',
-          service: 'Supabase turn storage',
-          action: 'POST /api/save-turn',
-          intent: 'store audio, turn manifest, and database row',
-          request: fetch('/api/save-turn', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              sessionId,
-              turn: turnNumber,
-              wav: b64,
-              mime: 'audio/webm',
-              duration_ms: recDuration,
-              reply_text: reply,
-              transcript,
-              provider: 'google',
-              assistant_wav: assistantPlayback.base64 || undefined,
-              assistant_mime: assistantPlayback.mime || undefined,
-              assistant_duration_ms: assistantPlayback.durationMs || 0,
-            }),
-          }),
-        },
-        {
-          id: 'session-user',
-          service: 'Session timeline',
-          action: `POST /api/session/${sessionId}/turn`,
-          intent: 'append user transcript to session record',
-          request: fetch(`/api/session/${sessionId}/turn`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ role: 'user', text: transcript || '' }),
-          }),
-        },
-        {
-          id: 'session-assistant',
-          service: 'Session timeline',
-          action: `POST /api/session/${sessionId}/turn`,
-          intent: 'append assistant reply to session record',
-          request: fetch(`/api/session/${sessionId}/turn`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ role: 'assistant', text: reply || '' }),
-          }),
-        },
-      ]
-
-      logClientDiagnostic('log', 'persist:dispatch', {
-        sessionId,
-        turn: turnNumber,
-        tasks: persistenceTasks.map((task) => ({
-          id: task.id,
-          service: task.service,
-          action: task.action,
-          intent: task.intent,
-        })),
-      })
-
-      let persistResults: PromiseSettledResult<any>[] = []
-      try {
-        persistResults = await Promise.allSettled(persistenceTasks.map((task) => task.request))
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : 'Unknown persistence error'
-        const detail = truncateForLog(reason, 160)
-        logClientDiagnostic('error', 'persist:aggregate-rejection', { sessionId, turn: turnNumber, reason: detail })
-        recordFatal('Turn failed — unable to save the conversation.', [
-          `Reason: ${detail}`,
-          'Resolve diagnostics before continuing.',
-        ])
-        return
-      }
-
-      const persistFailures: string[] = []
-      for (let i = 0; i < persistResults.length; i += 1) {
-        const meta = persistenceTasks[i]
-        const result = persistResults[i]
-        if (result.status === 'rejected') {
-          const reason = result.reason instanceof Error ? result.reason.message : String(result.reason ?? 'unknown error')
-          const detail = truncateForLog(reason, 160)
-          logClientDiagnostic('error', 'persist:rejected', { sessionId, turn: turnNumber, task: meta, reason: detail })
-          persistFailures.push(`${meta.service}: request rejected while attempting to ${meta.intent} — ${detail}`)
-          continue
-        }
-
-        const response = result.value as Response
-        if (!response || typeof response.ok !== 'boolean') {
-          logClientDiagnostic('error', 'persist:unknown-response-shape', { sessionId, turn: turnNumber, task: meta })
-          persistFailures.push(`${meta.service}: unknown response while attempting to ${meta.intent}`)
-          continue
-        }
-
-        if (!response.ok) {
-          const detail = await extractResponseError(response)
-          logClientDiagnostic('error', 'persist:http-error', { sessionId, turn: turnNumber, task: meta, detail })
-          const statusLabel = Number.isFinite(detail.status) ? `HTTP ${detail.status}` : 'HTTP status unavailable'
-          const message = detail.message ? `Message: ${truncateForLog(detail.message, 200)}` : 'No error message returned.'
-          persistFailures.push(
-            `${meta.service}: ${statusLabel} during ${meta.intent} (${meta.action}). ${message}`,
-          )
-          if (detail.message?.includes('SUPABASE_TURNS_TABLE')) {
-            persistFailures.push('Supabase turn table is not configured. Set SUPABASE_TURNS_TABLE to the table that stores turns.')
-          }
-          continue
-        }
-
-        logClientDiagnostic('log', 'persist:success', { sessionId, turn: turnNumber, task: meta })
-      }
-
-      if (persistFailures.length) {
-        recordFatal('Turn failed — saving data was unsuccessful.', [
-          ...persistFailures,
-          'Resolve diagnostics before continuing.',
-        ])
-        return
-      }
-
-      const nextTurn = turn + 1
-      setTurn(nextTurn)
-
-      pushLog('Finished playing → ready')
-      const reachedMax = nextTurn >= MAX_TURNS
-      if (providerSuggestedStop && !completionDetected && !finishRequestedRef.current) {
+      if (endIntent && !completionDetected && !finishRequestedRef.current) {
         pushLog('Provider end intent ignored—no user stop detected')
       }
 
-      const shouldEnd =
-        finishRequestedRef.current || reachedMax || completionDetected
-      inTurnRef.current = false
-
-      if (shouldEnd) {
-        if (!finishRequestedRef.current) {
-          finishRequestedRef.current = true
-          setFinishRequested(true)
-        }
-        await finalizeNow()
-      } else {
-        updateMachineState('readyToContinue')
-        if (
-          !finishRequestedRef.current &&
-          !fatalErrorRef.current &&
-          !startupErrorRef.current &&
-          typeof window !== 'undefined'
-        ) {
-          stopAutoAdvance()
-          autoAdvanceTimeoutRef.current = window.setTimeout(() => {
-            autoAdvanceTimeoutRef.current = null
-            if (!finishRequestedRef.current && !fatalErrorRef.current && !startupErrorRef.current) {
-              runTurnLoop().catch(() => {})
-            }
-          }, 50)
-        }
+      // Fetch the voice first so its audio is saved with the turn, then save
+      // while it plays. Saving used to wait for playback to finish, so a voice
+      // failure — or closing the tab mid-reply — lost an answer that had
+      // already been understood.
+      updateMachineState('speakingPrep')
+      const speech = await synthesizeSpeech(reply)
+      const assistantDurationMs = speech ? await measureAudioDurationMs(speech.base64, speech.mime) : 0
+      const job: PersistJob = {
+        sessionId,
+        turnNumber,
+        b64: answer.b64,
+        mime: answer.mime,
+        durationMs: answer.durationMs,
+        transcript,
+        reply,
+        assistant: { base64: speech?.base64 ?? null, mime: speech?.mime ?? 'audio/mpeg', durationMs: assistantDurationMs },
+        remaining: ['save-turn', 'session-user', 'session-assistant'],
       }
+      pendingPersistRef.current = job
+      const persistPromise = runPersistJob(job)
+
+      await playAssistantResponse(reply, {
+        speech,
+        onPlaybackStart: () => updateMachineState('playing'),
+      })
+
+      updateMachineState('thinking')
+      const persistFailures = await persistPromise
+      if (persistFailures.length) {
+        recordFatal(
+          'I heard you, but I could not save that answer yet. Press Try again to save it.',
+          persistFailures,
+          'persist',
+        )
+        return
+      }
+      pendingPersistRef.current = null
+      await completeTurn(turnNumber, completionDetected)
     } catch (error) {
       if (diagnosticSynopsis) {
         publishTranscriptSynopsis({
@@ -1890,13 +1928,12 @@ export function Home({ userHandle }: { userHandle?: string }) {
         })
       }
       const reason = error instanceof Error ? error.message : 'Unknown turn error'
-      recordFatal('Turn failed — unexpected error occurred.', [
+      recordFatal('Something went wrong, so I paused. Press Try again to carry on.', [
         `Reason: ${truncateForLog(reason, 160)}`,
-        'Resolve diagnostics before continuing.',
       ])
     }
   }, [
-    MAX_TURNS,
+    completeTurn,
     finalizeNow,
     manualStopRef,
     playDoneDetectingSound,
@@ -1905,77 +1942,49 @@ export function Home({ userHandle }: { userHandle?: string }) {
     playAssistantResponse,
     pushLog,
     recordFatal,
+    runPersistJob,
     sessionId,
     startupErrorRef,
     stopAutoAdvance,
+    synthesizeSpeech,
     fatalErrorRef,
-    turn,
     updateMachineState,
   ])
+  runTurnLoopRef.current = runTurnLoop
+
+  const startingRef = useRef(false)
 
   const startSession = useCallback(async () => {
-    if (hasStarted) return
-    if (!sessionId || !sessionId.trim()) {
-      const message = 'Intro request aborted: missing session identifier.'
-      logSessionDiagnostic('error', message, {
-        handle: normalizedHandle ?? null,
-        storedSessionId: readStoredSessionId(normalizedHandle),
-        cookies:
-          typeof document === 'undefined'
-            ? null
-            : truncateForLog(document.cookie || '(no cookies)', 200),
-      })
-      recordFatal('We could not start a new conversation. Please try again.', [
-        'The app could not find a session identifier before starting.',
-        'Run Diagnostics to confirm session storage and try again.',
-      ])
-      return
-    }
+    if (startingRef.current) return
     if (startupErrorRef.current || fatalErrorRef.current) return
+    startingRef.current = true
+    introDoneRef.current = false
     conversationRef.current = []
     setFinishRequested(false)
     finishRequestedRef.current = false
     setManualStopRequested(false)
     manualStopRef.current = false
     setHasStarted(true)
-    const storedSessionId = readStoredSessionId(normalizedHandle)
-    const cookiePreview =
-      typeof document === 'undefined' ? null : truncateForLog(document.cookie || '(no cookies)', 200)
+    updateMachineState('speakingPrep')
 
-    logSessionDiagnostic('log', 'Preparing intro request with session context.', {
-      handle: normalizedHandle ?? null,
-      sessionId,
-      storedSessionId: storedSessionId ?? null,
-      cookies: cookiePreview,
-    })
-    if (storedSessionId && storedSessionId !== sessionId) {
-      logSessionDiagnostic('error', 'Session identifier mismatch between memory and storage.', {
-        handle: normalizedHandle ?? null,
-        inMemory: sessionId,
-        stored: storedSessionId,
-      })
-    } else if (!storedSessionId) {
-      logSessionDiagnostic('error', 'No stored session identifier found prior to intro request.', {
-        handle: normalizedHandle ?? null,
-        inMemory: sessionId,
-        cookies: cookiePreview,
-      })
-    }
-    const introPrepStartedAt = Date.now()
-    const ensureIntroDelay = async () => {
-      const elapsed = Date.now() - introPrepStartedAt
-      const waitMs = INTRO_MIN_PREP_MS - elapsed
-      if (waitMs > 0) {
-        if (waitMs > 50) {
-          pushLog(`Intro ready. Waiting ${waitMs}ms to finish memory sync…`)
-        }
-        await new Promise((resolve) => setTimeout(resolve, waitMs))
+    // A fresh session may still be on its way (e.g. right after "Start again").
+    let activeSessionId = sessionId
+    if (!activeSessionId) {
+      try {
+        activeSessionId = (await ensureSessionIdOnce(normalizedHandle)).id
+        setSessionId(activeSessionId)
+      } catch (error) {
+        startingRef.current = false
+        recordFatal(
+          'I could not get ready to talk. Please press Try again.',
+          [`Reason: ${truncateForLog(error instanceof Error ? error.message : String(error), 160)}`],
+          'intro',
+        )
+        return
       }
     }
 
     let introMessage = ''
-    let introDebug: IntroDebugPayload | null = null
-
     try {
       try {
         await ensureSessionRecorder()
@@ -1983,177 +1992,155 @@ export function Home({ userHandle }: { userHandle?: string }) {
         pushLog('Session recorder unavailable; proceeding without combined audio')
       }
 
-      const res = await fetch(`/api/session/${sessionId}/intro`, { method: 'POST' })
+      const res = await fetch(`/api/session/${activeSessionId}/intro`, { method: 'POST' })
       const json = (await res.json().catch(() => null)) as IntroResponse | null
-      if (!res.ok) {
+      if (!res.ok || !json || typeof json.message !== 'string' || !json.message.trim().length) {
         const snippet = json ? truncateForLog(JSON.stringify(json), 200) : ''
-        const details: string[] = [`Status: ${res.status}`]
-        if (snippet) {
-          details.push(`Body: ${snippet}`)
-        }
-        recordFatal('I could not think of a first question. Please try again.', [
-          ...details,
-          'Run Diagnostics and resolve the failure before starting again.',
-        ])
+        startingRef.current = false
+        recordFatal(
+          'I could not think of a first question. Please press Try again.',
+          [`Status: ${res.status}`, ...(snippet ? [`Body: ${snippet}`] : [])],
+          'intro',
+        )
         return
       }
-      if (json?.fallback) {
-        const details: string[] = []
-        if (json.reason) {
-          details.push(`Reason: ${truncateForLog(json.reason, 160)}`)
-        }
-        if (json?.debug?.fallbackQuestion) {
-          details.push(`Fallback question: ${truncateForLog(json.debug.fallbackQuestion, 160)}`)
-        }
-        details.push('Resolve diagnostics before continuing.')
-        recordFatal('I could not think of a first question. Please try again.', details)
-        return
-      }
-      if (!json || typeof json.message !== 'string' || !json.message.trim().length) {
-        recordFatal('I could not think of a first question. Please try again.', [
-          'The assistant cannot begin without a scripted welcome.',
-        ])
-        return
+      // The server's fallback opener is curated copy written for exactly this
+      // case. It used to be treated as fatal, which defeated its purpose.
+      if (json.fallback) {
+        pushLog(`[init] Using fallback opener${json.reason ? ` (${truncateForLog(json.reason, 120)})` : ''}`)
       }
       introMessage = json.message.trim()
-      introDebug = json.debug ?? null
-
+      const introDebug = json.debug ?? null
       if (introDebug) {
-        const parts: string[] = []
-        if (introDebug.hasPriorSessions) {
-          const sessionCount = (
-            typeof introDebug.sessionCount === 'number' ? introDebug.sessionCount : undefined
-          )
-          parts.push(`history sessions: ${sessionCount ? String(sessionCount) : 'yes'}`)
-        } else {
-          parts.push('history sessions: none yet')
-        }
+        const parts: string[] = [
+          introDebug.hasPriorSessions
+            ? `history sessions: ${typeof introDebug.sessionCount === 'number' ? introDebug.sessionCount : 'yes'}`
+            : 'history sessions: none yet',
+        ]
         const rememberedDetails = formatPreviewList(introDebug.rememberedDetails, 3)
-        if (rememberedDetails) {
-          parts.push(`details: ${rememberedDetails}`)
-        }
-        const rememberedTitles = formatPreviewList(introDebug.rememberedTitles, 3)
-        if (rememberedTitles) {
-          parts.push(`titles: ${rememberedTitles}`)
-        }
-        if (parts.length) {
-          pushLog(`[init] Memory snapshot → ${parts.join(' · ')}`)
-        }
-        if (introDebug.askedQuestionsPreview && introDebug.askedQuestionsPreview.length) {
-          const avoidList = formatPreviewList(introDebug.askedQuestionsPreview, 4)
-          if (avoidList) {
-            pushLog(`[init] Avoid repeating → ${avoidList}`)
-          }
-        }
-        if (introDebug.primerPreview) {
-          pushLog(`[init] Primer preview → ${truncateForLog(introDebug.primerPreview, 180)}`)
-        }
-        if (introDebug.fallbackQuestion) {
-          pushLog(`[init] Primer fallback candidate → ${truncateForLog(introDebug.fallbackQuestion, 120)}`)
-        }
-      }
-      if (json?.reason) {
-        pushLog(`[init] Intro diagnostic note → ${truncateForLog(json.reason, 160)}`)
+        if (rememberedDetails) parts.push(`details: ${rememberedDetails}`)
+        pushLog(`[init] Memory snapshot → ${parts.join(' · ')}`)
       }
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'Unknown intro error'
-      recordFatal('I could not get ready to talk. Please try again.', [
-        `Reason: ${truncateForLog(reason, 160)}`,
-        'Check diagnostics and try again.',
-      ])
+      startingRef.current = false
+      recordFatal(
+        'I could not get ready to talk. Please press Try again.',
+        [`Reason: ${truncateForLog(error instanceof Error ? error.message : 'Unknown intro error', 160)}`],
+        'intro',
+      )
       return
     }
 
     pushLog(`[init] Intro message (model): ${truncateForLog(introMessage, 220)}`)
     conversationRef.current.push({ role: 'assistant', text: introMessage })
+    fetch(`/api/session/${activeSessionId}/turn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'assistant', text: introMessage }),
+    }).catch(() => {})
 
-    try {
-      await fetch(`/api/session/${sessionId}/turn`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ role: 'assistant', text: introMessage }),
-      })
-    } catch {}
-
-    await ensureIntroDelay()
-    const preTtsStoredSessionId = readStoredSessionId(normalizedHandle)
-    const preTtsCookies =
-      typeof document === 'undefined' ? null : truncateForLog(document.cookie || '(no cookies)', 200)
-    logSessionDiagnostic('log', 'Intro ready; verifying session context before playback.', {
-      handle: normalizedHandle ?? null,
-      sessionId,
-      storedSessionId: preTtsStoredSessionId ?? null,
-      cookies: preTtsCookies,
-    })
-    if (!sessionId || !sessionId.trim()) {
-      logSessionDiagnostic('error', 'TTS playback blocked: missing session identifier.', {
-        handle: normalizedHandle ?? null,
-        storedSessionId: preTtsStoredSessionId ?? null,
-        cookies: preTtsCookies,
-      })
-      recordFatal('We lost track of this conversation. Please start again.', [
-        'The app could not confirm the session before speaking.',
-      ])
-      return
-    }
     pushLog('Intro message ready → playing')
-    let introPlaybackStarted = false
-    updateMachineState('speakingPrep')
-    try {
-      await playAssistantResponse(introMessage, {
-        onPlaybackStart: () => {
-          introPlaybackStarted = true
-          updateMachineState('playing')
-        },
-      })
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : 'Unknown TTS error'
-      recordFatal('I could not speak out loud. Please check your volume and try again.', [
-        `Reason: ${truncateForLog(reason, 160)}`,
-        'Review the text-to-speech diagnostics before retrying.',
-      ])
-      return
-    }
+    await playAssistantResponse(introMessage, {
+      onPlaybackStart: () => updateMachineState('playing'),
+    })
+    introDoneRef.current = true
+    startingRef.current = false
 
-    if (!introPlaybackStarted) {
-      updateMachineState('playing')
-    }
-
-    if (fatalErrorRef.current || startupErrorRef.current) {
-      return
-    }
-
-    if (!finishRequestedRef.current) {
-      updateMachineState('readyToContinue')
-    }
-
-    if (
-      !finishRequestedRef.current &&
-      !fatalErrorRef.current &&
-      !startupErrorRef.current &&
-      typeof window !== 'undefined'
-    ) {
+    if (fatalErrorRef.current || startupErrorRef.current || finishRequestedRef.current) return
+    updateMachineState('readyToContinue')
+    if (typeof window !== 'undefined') {
       stopAutoAdvance()
       autoAdvanceTimeoutRef.current = window.setTimeout(() => {
         autoAdvanceTimeoutRef.current = null
         if (!finishRequestedRef.current && !fatalErrorRef.current && !startupErrorRef.current) {
-          runTurnLoop().catch(() => {})
+          runTurnLoopRef.current().catch(() => {})
         }
       }, 700)
     }
   }, [
     ensureSessionRecorder,
-    hasStarted,
     manualStopRef,
     playAssistantResponse,
     pushLog,
     recordFatal,
-    runTurnLoop,
     normalizedHandle,
     sessionId,
     startupErrorRef,
     stopAutoAdvance,
     fatalErrorRef,
+    updateMachineState,
+  ])
+  const startSessionRef = useRef(startSession)
+  startSessionRef.current = startSession
+
+  /**
+   * "Try again" on any alert. It used to call the Start-again reset, which
+   * cleared none of the errors, so the button did nothing and the big circle
+   * stayed disabled until the page was reloaded.
+   */
+  const handleRetry = useCallback(() => {
+    const action: RetryAction = startupErrorRef.current ? 'session' : retryActionRef.current ?? 'resume'
+    retryActionRef.current = null
+    pushLog(`Retry requested (${action})`)
+    setFatalError(null)
+    setFatalDetails([])
+    fatalErrorRef.current = null
+    setStartupError(null)
+    setStartupDetails([])
+    startupErrorRef.current = null
+    setProviderError(null)
+    manualStopRef.current = false
+    setManualStopRequested(false)
+    stopAutoAdvance()
+
+    if (action === 'session') {
+      discardSession()
+      initSession()
+      return
+    }
+    if (action === 'finalize') {
+      finalizeNow().catch(() => {})
+      return
+    }
+    finishRequestedRef.current = false
+    setFinishRequested(false)
+    if (action === 'intro' || !introDoneRef.current) {
+      startingRef.current = false
+      startSessionRef.current().catch(() => {})
+      return
+    }
+    if (action === 'persist' && pendingPersistRef.current) {
+      const job = pendingPersistRef.current
+      inTurnRef.current = true
+      updateMachineState('thinking')
+      runPersistJob(job)
+        .then((failures) => {
+          if (failures.length) {
+            recordFatal(
+              'I heard you, but I could not save that answer yet. Press Try again to save it.',
+              failures,
+              'persist',
+            )
+            return
+          }
+          pendingPersistRef.current = null
+          return completeTurn(job.turnNumber, false)
+        })
+        .catch(() => {})
+      return
+    }
+    // 'answer' re-sends the held recording; 'resume' simply listens again.
+    updateMachineState('readyToContinue')
+    runTurnLoopRef.current().catch(() => {})
+  }, [
+    completeTurn,
+    discardSession,
+    finalizeNow,
+    initSession,
+    pushLog,
+    recordFatal,
+    runPersistJob,
+    stopAutoAdvance,
     updateMachineState,
   ])
 
@@ -2220,9 +2207,41 @@ export function Home({ userHandle }: { userHandle?: string }) {
     if (machineState === 'recording') {
       requestManualStop()
     } else if (machineState === 'playing') {
-      recorderRef.current?.skipPlayback()
+      skipSpeech()
     }
-  }, [fatalError, hasStarted, machineState, requestManualStop, startSession, startupError])
+  }, [fatalError, hasStarted, machineState, requestManualStop, skipSpeech, startSession, startupError])
+
+  const handleStartAgain = useCallback(() => {
+    stopAutoAdvance()
+    skipSpeech()
+    try {
+      recorderRef.current?.cancel()
+    } catch {}
+    recorderRef.current = null
+    sessionAudioUrlRef.current = null
+    sessionAudioDurationRef.current = 0
+    pendingAnswerRef.current = null
+    pendingPersistRef.current = null
+    pendingRecordingRef.current = null
+    retryActionRef.current = null
+    conversationRef.current = []
+    turnRef.current = 0
+    introDoneRef.current = false
+    startingRef.current = false
+    inTurnRef.current = false
+    setCurrentPrompt(null)
+    setQuestionNumber(0)
+    setHasStarted(false)
+    setTurn(0)
+    setFinishRequested(false)
+    finishRequestedRef.current = false
+    manualStopRef.current = false
+    setManualStopRequested(false)
+    updateMachineState('idle')
+    // The finished session was discarded on finalize; open the next one now so
+    // it is ready by the time the circle is pressed.
+    initSession()
+  }, [initSession, skipSpeech, stopAutoAdvance, updateMachineState])
 
   const handleNameYourself = useCallback(() => {
     setIsAccountMenuOpen(true)
@@ -2235,19 +2254,23 @@ export function Home({ userHandle }: { userHandle?: string }) {
   const _isInitialState = !hasStarted && machineState === 'idle'
   const heroBadge = '' // Badge removed — title + description are sufficient
   const heroIcon = finishRequested ? '' : manualStopRequested ? '' : visual.icon
-  const heroTitle = finishRequested
-    ? 'Wrapping Up'
+  // Once saved, "All done" — it used to keep saying "Wrapping Up" forever.
+  const isWrappingUp = finishRequested && machineState !== 'doneSuccess'
+  const heroTitle = isWrappingUp
+    ? 'Saving'
     : manualStopRequested
-      ? 'Stopping'
+      ? 'One moment'
       : visual.title
-  const heroDescription = finishRequested
-    ? 'Saving your session…'
+  const heroDescription = isWrappingUp
+    ? 'Saving your story…'
     : manualStopRequested
-      ? 'Finishing this turn…'
+      ? 'Finishing what you said…'
       : visual.description
   const heroDisabled = Boolean(startupError || fatalError)
-  const heroAriaLabel = finishRequested
-    ? 'Wrapping up the session'
+  const heroAriaLabel = machineState === 'doneSuccess'
+    ? 'All done. Your story is saved.'
+    : isWrappingUp
+    ? 'Saving your story'
     : manualStopRequested
       ? 'Stopping the recording'
       : machineState === 'recording'
@@ -2298,7 +2321,7 @@ export function Home({ userHandle }: { userHandle?: string }) {
   const showSkipButton =
     !heroDisabled && !finishRequested && machineState === 'recording' && !manualStopRequested && hasStarted
   const statusHint = manualStopRequested
-    ? 'Next queued — finishing this turn…'
+    ? 'One moment — finishing what you said…'
     : showSkipButton
       ? 'Press if you are ready for the next question.'
       : null
@@ -2326,7 +2349,7 @@ export function Home({ userHandle }: { userHandle?: string }) {
   // Memoize FloatingVoiceRecorder props to prevent unnecessary re-renders that restart voice
   const floatingRecorderProps = useMemo(() => {
     const buttonClasses = ['hero-button']
-    if (finishRequested) {
+    if (isWrappingUp) {
       buttonClasses.push('is-finishing')
     } else if (manualStopRequested) {
       buttonClasses.push('is-stopping')
@@ -2336,7 +2359,7 @@ export function Home({ userHandle }: { userHandle?: string }) {
     if (heroDisabled) {
       buttonClasses.push('is-disabled')
     }
-    const tone = finishRequested
+    const tone = isWrappingUp
       ? { accent: '#f97316', gradient: 'linear-gradient(135deg, rgba(255, 186, 102, 0.36), rgba(255, 247, 237, 0.88))' }
       : manualStopRequested
         ? { accent: '#ef4444', gradient: 'linear-gradient(135deg, rgba(248, 113, 113, 0.26), rgba(244, 114, 182, 0.22))' }
@@ -2374,40 +2397,30 @@ export function Home({ userHandle }: { userHandle?: string }) {
       diagnosticsHref,
       accountHandle: displayHandle,
       onNameYourself: handleNameYourself,
+      onStartAgain: handleStartAgain,
+      onRetry: handleRetry,
+      currentPrompt,
+      questionNumber,
     }
   }, [
-    sessionId, machineState, turn, hasStarted, finishRequested, audioLevel,
+    sessionId, machineState, turn, hasStarted, finishRequested, isWrappingUp, audioLevel,
     providerError, startupError, startupDetails, fatalError, fatalDetails,
     handleHeroPress, requestFinish, requestManualStop, manualStopRequested,
     visual, heroAriaLabel, heroIcon, heroBadge, heroTitle, heroDescription,
     heroDisabled, statusMessage, showSkipButton, statusHint, diagnosticsHref,
-    displayHandle, handleNameYourself,
+    displayHandle, handleNameYourself, handleStartAgain, handleRetry, currentPrompt, questionNumber,
   ])
 
   return (
     <main className="home-main">
-      {/* Floating Voice Recorder - stays fixed while tabs change */}
-      <FloatingVoiceRecorder
-        {...floatingRecorderProps}
-        onStartAgain={() => {
-          try {
-            recorderRef.current?.cancel()
-          } catch {}
-          recorderRef.current = null
-          sessionAudioUrlRef.current = null
-          sessionAudioDurationRef.current = 0
-          conversationRef.current = []
-          setHasStarted(false)
-          setTurn(0)
-          setFinishRequested(false)
-          finishRequestedRef.current = false
-          manualStopRef.current = false
-          setManualStopRequested(false)
-          updateMachineState('idle')
-        }}
-      />
-
       <div className="home-shell">
+        {/* The recorder stays mounted while tabs change. It sits in the content
+            column on wide screens (it used to float above the whole grid,
+            pushing the sidebar below it) and comes first on a phone. */}
+        <div className="home-recorder">
+          <FloatingVoiceRecorder {...floatingRecorderProps} />
+        </div>
+
         <aside className="home-sidebar">
           <div className="account-switcher" ref={accountSwitcherRef}>
             <button

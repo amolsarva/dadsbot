@@ -195,11 +195,20 @@ a:hover {
   margin: 0 auto;
   display: grid;
   grid-template-columns: 260px minmax(0, 1fr);
-  gap: 32px;
+  grid-template-areas:
+    "sidebar recorder"
+    "sidebar content";
+  gap: 24px 32px;
   align-items: start;
 }
 
+.home-recorder {
+  grid-area: recorder;
+  min-width: 0;
+}
+
 .home-sidebar {
+  grid-area: sidebar;
   width: 240px;
   flex-shrink: 0;
   display: flex;
@@ -245,6 +254,7 @@ a:hover {
 }
 
 .home-content {
+  grid-area: content;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -1438,6 +1448,11 @@ input[type="checkbox"] {
      column off-screen. Collapse the track instead. */
   .home-shell {
     grid-template-columns: minmax(0, 1fr);
+    /* The circle first: on a phone it is the one thing that matters. */
+    grid-template-areas:
+      "recorder"
+      "sidebar"
+      "content";
     gap: 20px;
   }
 
@@ -2758,4 +2773,19 @@ input[type="checkbox"] {
   min-height: 56px;
   min-width: 140px;
   font-size: 18px;
+}
+
+/* The current question, in writing as well as out loud. */
+.recorder-caption {
+  margin: 0;
+  width: 100%;
+  max-width: 34em;
+  padding: 14px 18px;
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+  font-size: var(--font-lg);
+  line-height: 1.5;
+  text-align: left;
 }
