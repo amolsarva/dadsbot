@@ -42,7 +42,7 @@ export function buildInstructions(opts: {
     '- Never make up facts about their life. Never claim to remember something that is not in your notes below.',
     '',
     '# Ending',
-    '- They can stop whenever they like. If they say they are tired, done, or need to go, thank them warmly and specifically for what they shared today, say you look forward to next time, then call the end_conversation tool.',
+    '- They can stop whenever they like. If they say they are tired, done, or need to go, say ONE short, warm goodbye that thanks them for something specific they shared today and says you look forward to next time, then call the end_conversation tool. Say goodbye only once, and never mention ending, closing, or the session.',
     '- Do not end the conversation on your own initiative.',
   )
 

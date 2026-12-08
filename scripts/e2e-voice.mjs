@@ -78,6 +78,10 @@ await page.waitForSelector('text=What his father was like')
 const talk = await ctx.newPage()
 await talk.route('**/__fixture.wav', (r) => r.fulfill({ path: WAV, contentType: 'audio/wav' }))
 await talk.addInitScript(MIC_SHIM)
+if (process.env.TALK_DEBUG) {
+  await talk.addInitScript(() => { globalThis.__TALK_DEBUG = true })
+  talk.on('console', (m) => m.text().startsWith('[dbg]') && log(m.text().slice(0, 200)))
+}
 talk.on('console', (m) => (m.type() === 'error' || m.type() === 'warning') && log('talk console', m.type(), m.text().slice(0, 200)))
 await talk.goto(link)
 await talk.click('button.start-btn', { force: true })
@@ -89,8 +93,8 @@ while (Date.now() - t0 < 300_000) {
   if (await talk.locator('text=Thank you, Nanna').count()) break
   const err = await talk.locator('.notice h2').count()
   if (err) fail('talk page error: ' + (await talk.locator('.notice').textContent()))
-  const cap = ((await talk.locator('.caption:not(.yours)').textContent().catch(() => '')) || '').trim()
-  const yours = ((await talk.locator('.caption.yours').textContent().catch(() => '')) || '').trim()
+  const cap = ((await talk.locator('.caption:not(.yours)').textContent({ timeout: 500 }).catch(() => '')) || '').trim()
+  const yours = ((await talk.locator('.caption.yours').textContent({ timeout: 500 }).catch(() => '')) || '').trim()
   if (!lastCaption && cap) log('FIRST WORDS:', cap)
   if (cap && cap !== lastCaption && !cap.startsWith(lastCaption.slice(0, 40)) ) log('INTERVIEWER:', cap)
   if (cap) lastCaption = cap

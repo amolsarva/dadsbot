@@ -190,7 +190,12 @@ export class TalkCall {
     this.dc = dc
     dc.onmessage = (ev) => {
       try {
-        this.onEvent(JSON.parse(ev.data))
+        const e = JSON.parse(ev.data)
+        if ((globalThis as any).__TALK_DEBUG && !/delta$/.test(e.type)) {
+          const extra = e.type === 'response.done' ? JSON.stringify((e.response?.output || []).map((o: any) => o.type + ':' + (o.name || ''))) : ''
+          console.info('[dbg]', e.type, extra)
+        }
+        this.onEvent(e)
       } catch {}
     }
     const opened = new Promise<void>((resolve, reject) => {
@@ -545,10 +550,13 @@ export class TalkCall {
     this.set({ phase: 'finishing' })
     this.accumulatedSec = this.elapsed()
     this.lastConnectedAt = 0
+    if ((globalThis as any).__TALK_DEBUG) console.info('[dbg]', 'finish start')
     await this.stopRecorder()
+    if ((globalThis as any).__TALK_DEBUG) console.info('[dbg]', 'recorder stopped')
     this.teardownConnection()
     // Let pending audio pieces finish uploading (bounded so the button never hangs).
     await Promise.race([this.uploads, sleep(12_000)])
+    if ((globalThis as any).__TALK_DEBUG) console.info('[dbg]', 'uploads done')
     let done = false
     for (let attempt = 0; attempt < 4 && !done; attempt++) {
       try {
@@ -561,6 +569,7 @@ export class TalkCall {
       } catch {}
       if (!done) await sleep(1000 * 2 ** attempt)
     }
+    if ((globalThis as any).__TALK_DEBUG) console.info('[dbg]', 'end posted', done)
     this.cleanupAll()
     this.set({ phase: 'done', activity: 'listening', savedAt: Date.now() })
   }
